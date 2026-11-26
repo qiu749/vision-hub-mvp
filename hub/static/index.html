@@ -996,16 +996,16 @@
 
   /* Unified On-Demand Right Side Panel (Proposal Artifact / Factory Memory / Factory Stats) */
   .ag-side-pane {
-    width: clamp(350px, 38%, 450px); flex-shrink: 0; border-left: 1px solid var(--border);
-    background: var(--sidebar); display: none; flex-direction: column; min-height: 0;
+    width: clamp(420px, 46%, 540px); flex-shrink: 0; border-left: 1px solid var(--border);
+    background: var(--sidebar); display: none; flex-direction: column; min-height: 0; overflow-x: hidden;
   }
   .ag-side-pane.open { display: flex; }
   .ag-side-head {
-    padding: 12px 16px; border-bottom: 1px solid var(--border);
+    padding: 12px 14px; border-bottom: 1px solid var(--border);
     display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0;
   }
   .ag-side-body {
-    flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px;
+    flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 14px;
     display: flex; flex-direction: column; gap: 12px;
   }
   .ag-side-foot {
@@ -1335,17 +1335,17 @@
         <div class="ag-side-pane" id="ag-side-pane">
           <!-- MODE 1: PROPOSAL ARTIFACT & HUMAN-IN-THE-LOOP APPROVAL -->
           <div id="ag-pane-proposal" style="display:none;flex-direction:column;height:100%;min-height:0;">
-            <div class="ag-side-head">
-              <div style="display:flex;align-items:center;gap:8px;min-width:0;">
-                <span style="font-size:13px;font-weight:600;white-space:nowrap;" id="prop-head-title">调优提案</span>
-                <span class="tag" id="prop-status-tag">待审核</span>
+            <div class="ag-side-head" style="gap:8px;">
+              <div style="display:flex;align-items:center;gap:6px;min-width:0;overflow:hidden;">
+                <span style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" id="prop-head-title">调优提案</span>
+                <span class="tag" style="flex-shrink:0;" id="prop-status-tag">待审核</span>
               </div>
-              <div style="display:flex;align-items:center;gap:6px;">
-                <div class="seg" id="prop-sub-tabs">
-                  <button class="active" data-t="matrix" onclick="switchPropSubTab('matrix')">验证矩阵</button>
-                  <button data-t="code" onclick="switchPropSubTab('code')">代码</button>
+              <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                <div class="seg" id="prop-sub-tabs" style="white-space:nowrap;">
+                  <button class="active" style="white-space:nowrap;padding:4px 8px;" data-t="matrix" onclick="switchPropSubTab('matrix')">验证矩阵</button>
+                  <button style="white-space:nowrap;padding:4px 8px;" data-t="code" onclick="switchPropSubTab('code')">代码</button>
                 </div>
-                <button class="cl-icon-btn" style="padding:4px 7px;" onclick="closeAgSidePane()">收起</button>
+                <button class="cl-icon-btn" style="padding:4px 7px;flex-shrink:0;" onclick="closeAgSidePane()">收起</button>
               </div>
             </div>
 
@@ -3582,6 +3582,10 @@ async function agSelectSession(sid) {
     document.getElementById('ag-cur-title').textContent = detail.title || '分析对话';
     renderAgSessionList();
     renderAgThread();
+    const linked = (AG.allProposals || []).find(p => p.session_id === sid);
+    if (linked && (!AG.activeProposal || AG.activeProposal.id !== linked.id)) {
+      openProposalArtifact(linked.id);
+    }
   } catch (e) {
     showToast(e.message, 3500);
   }
@@ -3873,12 +3877,17 @@ async function agSend(preset='') {
 
   try {
     const ws = await ensureAgWs();
+    const sendCtx = Object.assign({}, AG.context || {});
+    if (AG.activeProposal && AG.activeProposal.id) {
+      sendCtx.proposal_id = AG.activeProposal.id;
+      if (!sendCtx.model_code) sendCtx.model_code = AG.activeProposal.model_code;
+    }
     ws.send(JSON.stringify({
       type: 'message',
       session_id: AG.curSessionId,
       kernel: AG.kernel,
       prompt,
-      context: AG.context || {},
+      context: sendCtx,
     }));
   } catch (e) {
     showToast(e.message, 4000);

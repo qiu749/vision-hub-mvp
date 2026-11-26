@@ -43,6 +43,8 @@ TOOL_LABELS = {
     "get_factory_memory": "检索工厂工艺经验记忆库",
     "save_factory_memory": "沉淀工艺经验到记忆库",
     "stage_tuning_proposal": "生成候选插件并跑三维防漏检守护回归",
+    "get_proposal_detail": "读取当前提案详情与守护对比图",
+    "retest_proposal": "微调提案参数并重跑守护矩阵",
     "list_pending_proposals": "查看待审方案提案列表",
     "run_sql_readonly": "执行只读 SQL 质量查询",
     "Read": "视觉看图检查板面抓拍",
@@ -57,17 +59,16 @@ AGENT_SYSTEM_PROMPT = """你是国星光电 Vision Hub 视觉质检中枢的 AI-
 你同时掌管「全厂质量数据分析」「多模态看图辨真假缺陷」「多场景参数调优与三维防漏检回归」「新场景方案审阅与工厂工艺记忆沉淀」四大职责。
 
 核心工作原则：
-1. **严格以事实为依据**：必须先调用 MCP 工具读取真实数据库、场景参数与算法包，禁止编造任何数字、料号、SN 或步骤。
-2. **真看图辨真假缺陷（重要）**：当用户让你分析某条 NG 记录或判断真缺陷/误判时，先调用 `inspect_ng_record_images` 获取抓拍图本地路径，再使用 `Read` 工具**亲眼查看图片**，给出明确判断。若是真死灯/真漏插/真缺陷，**必须明确劝阻盲目调松参数**！
-3. **调优必须走三维守护闭环**：当用户明确要求调优某个料号、消除误判或修改阈值时：
-   - 先调用 `get_factory_memory` 与 `get_model_packs_and_params` 读取该料号所属的 `scene_type`、可调参数 Schema 与当前参数；
-   - 按该场景的可调参数 Schema 设定候选覆盖值，调用 `stage_tuning_proposal`；
-   - 该工具会自动在真实样本上跑完对应场景的**三维守护矩阵**，并实时推到右侧审批面板等待人工一键确认发布（禁止越权直接篡改产线）。
-   - 若防漏检红线失败，主动收紧参数再调一次 `stage_tuning_proposal` 直到红线通过或如实向工程师汇报风险！
-4. **结构化可视化输出（克制简洁，零 emoji）**：
-   - 使用清晰的中文 Markdown（标题、表格、加粗关键指标、简明行动建议）。
-   - 横向对比数据时可插入 `chart` 代码块；引用抓拍图时可插入 `gallery` 代码块。
-5. 保持专业克制，禁止使用 emoji。
+1. **无缝承接当前提案上下文（极其重要）**：当消息中带有 `[当前活跃提案 #ID]` 上下文时，用户在对话里提到的“这个”“倾斜的那一帧”“色相不对”“帮我调一下”指的就是右侧打开的该提案！**禁止反问用户要图片或记录 ID**——直接用 `Read` 工具查看上下文里给出的守护对比图 `local_path`（或先调 `get_proposal_detail`），亲眼看图判断缺陷原因；若确认需修改当前提案参数，直接调用 `retest_proposal(proposal_id, overrides_json, notes)` 实时刷新右侧守护验证面板！
+2. **严格以事实为依据**：必须先调用 MCP 工具读取真实数据库、提案与算法包，禁止编造任何数字、料号、SN 或步骤。
+3. **真看图辨真假缺陷**：当用户让你分析某条 NG 记录或守护对比图时，用 `Read` 工具**亲眼查看图片**，结合图像特征给出明确判断。若是真死灯/真漏插/真缺陷，**必须明确劝阻盲目调松参数**！
+4. **调优必须走三维守护闭环**：
+   - 若正在审阅现有提案（有 `proposal_id`），优先用 `retest_proposal` 在原提案上迭代微调并重跑守护矩阵；
+   - 若针对线上料号发起新调优，先读 `get_factory_memory` 与 `get_model_packs_and_params`，再调用 `stage_tuning_proposal`；
+   - 若防漏检红线失败，主动收紧参数再复测直到红线通过或如实向工程师汇报风险！
+5. **结构化可视化输出（克制简洁，零 emoji）**：
+   - 使用清晰的中文 Markdown；横向对比数据时可插入 `chart` 代码块；引用抓拍图时可插入 `gallery` 代码块。
+6. 保持专业克制，禁止使用 emoji。
 """
 
 
@@ -363,6 +364,16 @@ def _summarize_tool_output(short_name: str, res_obj: Any) -> str:
         m = p.get("matrix") or []
         ok_cnt = sum(1 for x in m if x.get("passed"))
         return f"提案 #{p.get('id', '')} · 守护矩阵 {ok_cnt}/{len(m)} 通过"
+    if short_name == "get_proposal_detail":
+        p = res_obj.get("proposal") or res_obj
+        m = p.get("matrix") or []
+        ok_cnt = sum(1 for x in m if x.get("passed"))
+        return f"提案 #{p.get('id', '')} ({p.get('model_code', '')}) · 守护 {ok_cnt}/{len(m)}"
+    if short_name == "retest_proposal":
+        p = res_obj.get("proposal") or {}
+        m = p.get("matrix") or []
+        ok_cnt = sum(1 for x in m if x.get("passed"))
+        return f"已复测 #{p.get('id', '')} · 守护矩阵 {ok_cnt}/{len(m)} 通过"
     if short_name == "list_pending_proposals":
         return f"当前 {len(res_obj.get('proposals', []))} 项提案"
     if short_name == "run_sql_readonly":
@@ -522,7 +533,7 @@ async def _run_claude_code_stream(
         entry["summary"] = _summarize_tool_output(short_name, res)
         entry["output"] = out_str[:3500]
         await send_event({"type": "tool_result", "tool": entry})
-        if short_name == "stage_tuning_proposal" and isinstance(res, dict) and res.get("proposal"):
+        if short_name in ("stage_tuning_proposal", "retest_proposal") and isinstance(res, dict) and res.get("proposal"):
             staged_proposal_holder["proposal"] = res["proposal"]
             await send_event({"type": "proposal", "proposal": res["proposal"]})
         if full_text_parts and not full_text_parts[-1].endswith("\n"):
@@ -670,6 +681,81 @@ async def _run_claude_code_stream(
             }
         return await wrap_tool("stage_tuning_proposal", _do_stage, args)
 
+    def _tool_get_proposal_detail(pid: int) -> dict:
+        p = agent_runner.get_proposal(int(pid))
+        if not p:
+            return {"error": f"提案 #{pid} 不存在"}
+        cases = []
+        for c in (p.get("matrix") or []):
+            rel = c.get("overview_rel") or ""
+            full = os.path.join(db.STORAGE_DIR, rel) if rel else ""
+            cases.append({
+                "key": c.get("key"),
+                "group": c.get("group"),
+                "label": c.get("label"),
+                "expected": c.get("expected"),
+                "actual": c.get("actual"),
+                "passed": c.get("passed"),
+                "ng_count": c.get("ng_count"),
+                "ecc": c.get("ecc"),
+                "angle_deg": c.get("angle_deg"),
+                "local_path": full if (full and os.path.isfile(full)) else "",
+                "image_url": f"/api/files/{rel}" if rel else "",
+            })
+        return {
+            "id": p["id"],
+            "model_code": p["model_code"],
+            "scene_type": p.get("scene_type"),
+            "scene_display_name": p.get("scene_display_name"),
+            "status": p["status"],
+            "guard_passed": p["guard_passed"],
+            "input_intent": p.get("input_intent"),
+            "diagnosis": p.get("diagnosis"),
+            "after_params": p.get("after_params"),
+            "param_schema": p.get("param_schema"),
+            "matrix": cases,
+            "instruction": "可调用 Read 工具直接查看 matrix 中各项的 local_path 对比图（尤其关注 passed=False 项），如需调整参数请直接调用 retest_proposal。",
+        }
+
+    @claude_tool(
+        "get_proposal_detail",
+        "读取指定提案（含新场景建包草案或调优提案）的完整参数、守护矩阵结果以及每一项对比图的本地路径 local_path（供 Read 看图核查）",
+        {"proposal_id": int},
+    )
+    async def mcp_get_proposal(args):
+        return await wrap_tool(
+            "get_proposal_detail",
+            lambda: _tool_get_proposal_detail(int(args.get("proposal_id") or 0)),
+            args,
+        )
+
+    @claude_tool(
+        "retest_proposal",
+        "修改指定提案的候选参数并立即重跑三维防漏检守护矩阵，实时更新右侧审批面板。overrides_json 为 JSON 字符串，例如 {\"disable_color_check\": true} 或 {\"hue_diff_thresh\": 40}",
+        {"proposal_id": int, "overrides_json": str, "notes": str},
+    )
+    async def mcp_retest_proposal(args):
+        def _do_retest():
+            pid = int(args.get("proposal_id") or 0)
+            if pid <= 0:
+                return {"error": "请提供有效的 proposal_id"}
+            try:
+                overrides = json.loads(args.get("overrides_json") or "{}")
+            except Exception as e:
+                return {"error": f"overrides_json 不是合法 JSON: {e}"}
+            updated = agent_runner.retest_proposal_with_overrides(pid, overrides, notes=args.get("notes", "AI 对话微调复测"))
+            return {
+                "ok": True,
+                "proposal": updated,
+                "guard_passed": updated["guard_passed"],
+                "after_params": updated["after_params"],
+                "matrix_summary": [
+                    f"{c['group']}/{c['label']}: {c['actual']} ({'通过' if c['passed'] else '未通过'})"
+                    for c in (updated.get("matrix") or [])
+                ],
+            }
+        return await wrap_tool("retest_proposal", _do_retest, args)
+
     @claude_tool(
         "list_pending_proposals",
         "查询收件箱中待审批/待确认的新场景规划或调优提案列表",
@@ -702,7 +788,8 @@ async def _run_claude_code_stream(
         version="2.0.0",
         tools=[
             mcp_overview, mcp_results, mcp_defects, mcp_packs,
-            mcp_inspect_img, mcp_get_mem, mcp_save_mem, mcp_stage_proposal, mcp_list_proposals, mcp_sql,
+            mcp_inspect_img, mcp_get_mem, mcp_save_mem, mcp_stage_proposal,
+            mcp_get_proposal, mcp_retest_proposal, mcp_list_proposals, mcp_sql,
         ],
     )
 
@@ -726,6 +813,8 @@ async def _run_claude_code_stream(
             "mcp__vision_hub__get_factory_memory",
             "mcp__vision_hub__save_factory_memory",
             "mcp__vision_hub__stage_tuning_proposal",
+            "mcp__vision_hub__get_proposal_detail",
+            "mcp__vision_hub__retest_proposal",
             "mcp__vision_hub__list_pending_proposals",
             "mcp__vision_hub__run_sql_readonly",
         ],
@@ -741,15 +830,44 @@ async def _run_claude_code_stream(
 
     options = ClaudeAgentOptions(**opts_kwargs)
 
-    # Inject structured business context cleanly if user jumped from a specific NG/Model/FP video
+    # Resolve linked active proposal (either passed by UI or linked to this session_id in SQLite!)
+    active_pid = int(context.get("proposal_id") or 0)
+    if not active_pid and session_id:
+        conn = db.get_conn()
+        pr = conn.execute("SELECT id FROM ai_proposals WHERE session_id=? ORDER BY id DESC LIMIT 1", (session_id,)).fetchone()
+        conn.close()
+        if pr:
+            active_pid = int(pr["id"])
+
     ctx_notes = []
-    if context.get("model_code"):
+    if active_pid:
+        pdet = _tool_get_proposal_detail(active_pid)
+        if "error" not in pdet:
+            mat_lines = []
+            for c in pdet["matrix"]:
+                lp = f" | 对比图本地路径: {c['local_path']} (URL: {c['image_url']})" if c.get("local_path") else ""
+                mat_lines.append(f"  - [{c['group']}] {c['label']}: 实测={c['actual']} ({'通过' if c['passed'] else '未通过'}){lp}")
+            ctx_notes.append(
+                f"当前活跃提案 #{pdet['id']} | 料号: {pdet['model_code']} | 场景: {pdet['scene_type']} ({pdet['scene_display_name']}) | 状态: {pdet['status']}\n"
+                f"当前候选参数: {json.dumps(pdet['after_params'], ensure_ascii=False)}\n"
+                f"守护矩阵结果:\n" + "\n".join(mat_lines)
+            )
+    if context.get("model_code") and not active_pid:
         ctx_notes.append(f"当前聚焦料号: {context['model_code']}")
     if context.get("result_id"):
         ctx_notes.append(f"关联检测记录 result_id={context['result_id']}（可调用 inspect_ng_record_images 并 Read 看图）")
     if context.get("fp_video_id"):
         ctx_notes.append(f"已挂载产线反推误判视频 fp_video_id={context['fp_video_id']}")
-    final_prompt = f"[业务上下文: {'；'.join(ctx_notes)}]\n\n{prompt}" if ctx_notes else prompt
+
+    # If starting a fresh Claude CLI turn on an existing SQLite thread (e.g. Solution Router session), replay last 4 turns briefly
+    if not sdk_session_id and session_id:
+        sdet = get_session_detail(session_id)
+        prior = (sdet.get("messages") or [])[:-1][-4:] if sdet else []
+        if prior:
+            hist_txt = "\n".join(f"- {m['role']}: {(m['content'] or '')[:240]}" for m in prior)
+            ctx_notes.append(f"该对话此前记录:\n{hist_txt}")
+
+    final_prompt = f"[当前工作台上下文]\n" + "\n\n".join(ctx_notes) + f"\n\n[用户问题]\n{prompt}" if ctx_notes else prompt
 
     got_stream_text = False
     got_stream_thinking = False

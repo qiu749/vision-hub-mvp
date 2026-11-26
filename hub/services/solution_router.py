@@ -276,6 +276,7 @@ def _draft_verify_and_self_fix(
     overrides = dict(preset_overrides or {})
     draft_zip_path = os.path.join(db.STORAGE_DIR, "packs", f"DRAFT_{model_code}_{proposal_id}_{int(time.time())}.zip")
     best_state = None
+    cached_tmpl = None
 
     for attempt in range(1, 4):  # 1 initial + up to MAX_RETRY=2 bounded self-corrections
         if attempt > 1 and (time.time() - t_budget_start) > 90.0:
@@ -285,8 +286,10 @@ def _draft_verify_and_self_fix(
         step_label = "沙箱自动试建模" if attempt == 1 else f"第 {attempt - 1} 轮有界自纠错重试"
         _append_timeline(proposal_id, f"draft_{attempt}", step_label, "running", f"场景: {engine.display_name}")
 
-        tmpl = engine.build_template(media_path, config={"param_overrides": overrides, "annotations": ann_boxes})
-        plugin_code = agent_runner.build_plugin_from_overrides(model_code, overrides, notes=f"AI 路由预设 ({scene_type})")
+        if cached_tmpl is None:
+            cached_tmpl = engine.build_template(media_path, config={"param_overrides": overrides, "annotations": ann_boxes})
+        tmpl = cached_tmpl
+        plugin_code = agent_runner.build_plugin_from_overrides(model_code, overrides, notes=f"AI 路由预设 ({scene_type})", scene_type=scene_type)
         manifest = pm.build_algorithm_pack_zip(model_code, "DRAFT", tmpl, draft_zip_path, custom_plugin_code=plugin_code, notes=intent or engine.display_name)
         loaded_draft = pm.load_algorithm_pack_zip(draft_zip_path, verify_dry_run=True)
 
