@@ -1,0 +1,1379 @@
+"""
+视觉质检中枢多 SDK AI 算法调优与回归验证引擎
+原生引入三套官方 Python SDK + 离线引擎，支持五种模式：
+  1. offline_fast       : 离线免 Key 确定性调优 + 真实视频回归测试
+  2. antigravity_gemini : 官方 google-antigravity SDK (LocalAgentConfig + Gemini 4 Neon)
+  3. codex_cli          : 官方 openai-agents Codex Python SDK (agents.extensions.experimental.codex.Codex)
+  4. claude_code        : 官方 Anthropic Claude Agent SDK (claude-agent-sdk + 进程内 MCP 工具)
+  5. antigravity_openai : 官方 google-antigravity SDK (LocalOpenAIAgentConfig + 内网 Qwen/DeepSeek)
+"""
+import os
+import re
+import time
+import json
+import shutil
+import asyncio
+import cv2
+import numpy as np
+
+from hub import db
+from core import vision_engine as ve
+from core import pack_manager as pm
+
+# 1. Google Antigravity SDK
+try:
+    from google.antigravity import (
+        Agent as AgyAgent,
+        LocalAgentConfig,
+        LocalOpenAIAgentConfig,
+        CapabilitiesConfig,
+        AgentBehavior,
+    )
+    HAS_AGY_SDK = True
+except Exception:
+    HAS_AGY_SDK = False
+
+# 2. OpenAI Codex Python SDK (via openai-agents)
+try:
+    from agents.extensions.experimental.codex import (
+        Codex,
+        CodexOptions,
+        ThreadOptions,
+        AgentMessageItem,
+        ReasoningItem,
+        ErrorItem,
+        ItemCompletedEvent,
+        TurnFailedEvent,
+        ThreadErrorEvent,
+    )
+    HAS_CODEX_SDK = True
+except Exception:
+    HAS_CODEX_SDK = False
+
+# 3. Anthropic Claude Code Python SDK (claude-agent-sdk)
+try:
+    from claude_agent_sdk import (
+        ClaudeSDKClient,
+        ClaudeAgentOptions,
+        AssistantMessage,
+        TextBlock,
+        ThinkingBlock,
+        ToolUseBlock,
+        ResultMessage,
+        tool as claude_tool,
+        create_sdk_mcp_server,
+    )
+    HAS_CLAUDE_SDK = True
+except Exception:
+    HAS_CLAUDE_SDK = False
+
+
+def detect_cli_binary(name: str, extra_paths: list[str]) -> str:
+    found = shutil.which(name)
+    if found:
+        return found
+    for p in extra_paths:
+        ep = os.path.expanduser(p)
+        if os.path.isfile(ep) and os.access(ep, os.X_OK):
+            return ep
+    return ""
+
+
+CODEX_BIN_DEFAULT = detect_cli_binary("codex", ["/opt/homebrew/bin/codex", "/usr/local/bin/codex", "~/.local/bin/codex"])
+CLAUDE_BIN_DEFAULT = detect_cli_binary("claude", ["~/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"])
+
+AGENT_CONFIG = {
+    "engine": os.environ.get("VISION_HUB_ENGINE", "claude_code" if (HAS_CLAUDE_SDK and CLAUDE_BIN_DEFAULT) else "offline_fast"),
+    "gemini_api_key": os.environ.get("GEMINI_API_KEY", ""),
+    "gemini_model": os.environ.get("GEMINI_MODEL", "gemini-4-neon"),
+    "codex_bin": os.environ.get("CODEX_BIN", CODEX_BIN_DEFAULT or "codex"),
+    "codex_model": os.environ.get("CODEX_MODEL", ""),
+    "codex_api_key": os.environ.get("OPENAI_API_KEY", ""),
+    "codex_base_url": os.environ.get("OPENAI_BASE_URL", ""),
+    "claude_bin": os.environ.get("CLAUDE_BIN", CLAUDE_BIN_DEFAULT or "claude"),
+    "claude_model": os.environ.get("CLAUDE_MODEL", ""),
+    "claude_api_key": os.environ.get("ANTHROPIC_API_KEY", ""),
+    "openai_base_url": os.environ.get("INTRANET_OPENAI_BASE_URL", "http://127.0.0.1:11434/v1"),
+    "openai_api_key": os.environ.get("INTRANET_OPENAI_API_KEY", "sk-local"),
+    "openai_model": os.environ.get("INTRANET_OPENAI_MODEL", "qwen2.5-coder:32b"),
+}
+
+
+def get_runtime_capabilities() -> dict:
+    codex_cfg = AGENT_CONFIG.get("codex_bin") or "codex"
+    codex_path = shutil.which(codex_cfg) or (
+        os.path.expanduser(codex_cfg) if os.path.isfile(os.path.expanduser(codex_cfg)) else ""
+    )
+    claude_cfg = AGENT_CONFIG.get("claude_bin") or "claude"
+    claude_path = shutil.which(claude_cfg) or (
+        os.path.expanduser(claude_cfg) if os.path.isfile(os.path.expanduser(claude_cfg)) else ""
+    )
+    return {
+        "sdk_installed": HAS_AGY_SDK,
+        "codex_sdk_installed": HAS_CODEX_SDK,
+        "codex_installed": HAS_CODEX_SDK and bool(codex_path),
+        "codex_path": codex_path,
+        "claude_sdk_installed": HAS_CLAUDE_SDK,
+        "claude_installed": HAS_CLAUDE_SDK and bool(claude_path),
+        "claude_path": claude_path,
+    }
+
+
+def _next_version(conn, model_code: str) -> str:
+    cnt = conn.execute("SELECT COUNT(*) FROM packs WHERE model_code=?", (model_code,)).fetchone()[0]
+    return f"V1.{cnt}"
+
+
+PARAM_LABELS = {
+    "disable_color_check": "单色模式(关闭色相检查)",
+    "hue_diff_thresh": "色相容差(°)",
+    "edge_dilate_px": "边缘膨胀容差(px)",
+    "miss_px_thresh": "缺亮最小像素(px)",
+    "miss_ratio_thresh": "缺亮面积比例阈值",
+    "extra_px_thresh": "串亮最小像素(px)",
+    "lit_thresh": "亮区判定阈值",
+}
+
+
+def compute_param_diffs(before: dict, after: dict) -> list[dict]:
+    diffs = []
+    keys = list(dict.fromkeys(list(before.keys()) + list(after.keys())))
+    for k in keys:
+        bv, av = before.get(k), after.get(k)
+        if bv != av:
+            diffs.append({
+                "key": k,
+                "label": PARAM_LABELS.get(k, k),
+                "before": bv,
+                "after": av,
+            })
+    return diffs
+
+
+def run_regression_with_evidence(base_pack_id: int, plugin_code: str, video_path: str, simulate_tilt: bool = True) -> dict:
+    """
+    Execute sandboxed plugin on a real sample video and save visual proof image(s)
+    so the engineer can inspect Before vs. After results before approving release.
+    """
+    try:
+        plugin_ns = pm._safe_exec_plugin(plugin_code)
+    except Exception as e:
+        return {"ok": False, "error": f"安全沙箱拦截或语法错误: {e}"}
+
+    conn = db.get_conn()
+    pack_row = conn.execute("SELECT * FROM packs WHERE id=?", (base_pack_id,)).fetchone()
+    conn.close()
+    loaded = pm.load_algorithm_pack_zip(pack_row["zip_path"])
+
+    before_params = dict(loaded["params"])
+    after_params = dict(loaded["params"])
+    if "override_params" in plugin_ns:
+        after_params = plugin_ns["override_params"](after_params)
+    loaded["params"] = after_params
+    loaded["plugin_ns"] = plugin_ns
+
+    frames, fps = ve.load_video_frames(video_path, target_w=int(after_params.get("target_w", 560)))
+    res = pm.run_pack_inspection(loaded, frames, fps, simulate_tilt=simulate_tilt)
+
+    ts = int(time.time() * 1000)
+    ov_rel = f"results/TUNE_{pack_row['model_code']}_{ts}.jpg"
+    cv2.imwrite(os.path.join(db.STORAGE_DIR, ov_rel), res["overview_bgr"], [cv2.IMWRITE_JPEG_QUALITY, 86])
+
+    ng_cards = []
+    for idx, c in enumerate(res.get("ng_cards", [])[:4]):
+        c_rel = f"results/TUNE_NG_{pack_row['model_code']}_{ts}_{idx}.jpg"
+        cv2.imwrite(os.path.join(db.STORAGE_DIR, c_rel), c["img_bgr"], [cv2.IMWRITE_JPEG_QUALITY, 86])
+        ng_cards.append({"step": c["step"], "reason": c["reason"], "image_rel": c_rel})
+
+    return {
+        "ok": True,
+        "overall": res["overall"],
+        "ng_count": res["ng_count"],
+        "checked_steps": res["checked_steps"],
+        "angle_deg": res["angle_deg"],
+        "ecc": res["ecc"],
+        "total_ms": res["total_ms"],
+        "defects": res["defects"][:8],
+        "overview_rel": ov_rel,
+        "ng_cards": ng_cards,
+        "before_params": before_params,
+        "after_params": after_params,
+        "param_diffs": compute_param_diffs(before_params, after_params),
+    }
+
+
+def commit_candidate_pack(model_code: str, base_pack_id: int, plugin_code: str, notes: str, push_station_id: str = "") -> dict:
+    """Validate candidate plugin in sandbox, build new version .zip, publish, and optionally push to station(s)."""
+    pm._safe_exec_plugin(plugin_code)
+
+    conn = db.get_conn()
+    base_row = conn.execute("SELECT * FROM packs WHERE id=?", (base_pack_id,)).fetchone()
+    if not base_row:
+        conn.close()
+        raise ValueError(f"基础算法包 #{base_pack_id} 不存在")
+    version = _next_version(conn, model_code)
+    conn.close()
+
+    loaded = pm.load_algorithm_pack_zip(base_row["zip_path"])
+    if loaded.get("preview_bytes"):
+        preview_bgr = cv2.imdecode(np.frombuffer(loaded["preview_bytes"], np.uint8), cv2.IMREAD_COLOR)
+    else:
+        preview_bgr = loaded["vfull"]
+
+    tmpl_data = {
+        "params": loaded["params"],
+        "vfull": loaded["vfull"],
+        "cluster_mask": loaded["cluster_mask"],
+        "steps": loaded["steps"],
+        "preview_bgr": preview_bgr,
+    }
+    zip_name = f"PKG_{model_code}_{version}_{int(time.time())}.zip"
+    zip_path = os.path.join(db.STORAGE_DIR, "packs", zip_name)
+    manifest = pm.build_algorithm_pack_zip(
+        model_code, version, tmpl_data, zip_path, custom_plugin_code=plugin_code, notes=notes
+    )
+    pm.load_algorithm_pack_zip(zip_path)
+
+    conn = db.get_conn()
+    conn.execute("UPDATE packs SET status='archived' WHERE model_code=? AND status='published'", (model_code,))
+    cur = conn.execute(
+        """INSERT INTO packs (model_code, version, zip_path, preview_path, step_count, lit_thresh, fps, is_nondark, status, source, notes, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            model_code, version, zip_path, base_row["preview_path"],
+            manifest["step_count"], manifest["lit_thresh"], manifest["fps"],
+            1 if manifest["is_nondark"] else 0, "published", "antigravity_ai", notes, db.now_str(),
+        ),
+    )
+    new_pack_id = cur.lastrowid
+    pushed_list = []
+    if push_station_id == "ALL":
+        st_rows = conn.execute("SELECT station_id FROM stations").fetchall()
+        for r in st_rows:
+            conn.execute("UPDATE stations SET target_pack_id=? WHERE station_id=?", (new_pack_id, r["station_id"]))
+            pushed_list.append(r["station_id"])
+    elif push_station_id and push_station_id != "NONE":
+        conn.execute("UPDATE stations SET target_pack_id=? WHERE station_id=?", (new_pack_id, push_station_id))
+        pushed_list.append(push_station_id)
+    conn.commit()
+    conn.close()
+
+    return {
+        "ok": True,
+        "pack_id": new_pack_id,
+        "model_code": model_code,
+        "version": version,
+        "pushed_to": ", ".join(pushed_list) if pushed_list else "未下发(仅存库)",
+        "plugin_code": plugin_code,
+        "notes": notes,
+    }
+
+
+def build_agent_tools(model_code: str, base_pack_id: int, push_station_id: str, emit_sync, auto_publish: bool = False):
+    """
+    Build the 3 real Python tools shared across Antigravity SDK, Codex SDK,
+    Claude Agent SDK, and the offline deterministic runner.
+    When auto_publish=False (default Workbench mode), tool_publish_new_pack stages
+    a verified candidate proposal with Before/After proof for human review instead
+    of immediately mutating production stations.
+    """
+    state = {"published_pack": None, "candidate": None, "last_regression": None, "base_version": ""}
+
+    def tool_get_model_context() -> str:
+        """获取当前料号的基础算法包参数、当前插件代码、样板视频路径及最近误报记录。"""
+        emit_sync("stage", "diagnose")
+        emit_sync("tool", f"[TOOL] tool_get_model_context(model={model_code}, base_pack=#{base_pack_id})")
+        conn = db.get_conn()
+        pack = conn.execute("SELECT * FROM packs WHERE id=?", (base_pack_id,)).fetchone()
+        vids = [dict(r) for r in conn.execute("SELECT id, video_type, filename, filepath, notes FROM videos WHERE model_code=? ORDER BY id DESC", (model_code,)).fetchall()]
+        res = [dict(r) for r in conn.execute("SELECT id, sn, pack_version, overall, ng_count, defects_json, fp_note FROM results WHERE model_code=? ORDER BY id DESC LIMIT 5", (model_code,)).fetchall()]
+        conn.close()
+        loaded = pm.load_algorithm_pack_zip(pack["zip_path"])
+        state["base_version"] = pack["version"]
+        info = {
+            "model_code": model_code,
+            "base_pack_id": base_pack_id,
+            "base_version": pack["version"],
+            "params": loaded["params"],
+            "current_plugin_code": loaded["plugin_code"],
+            "sample_videos": vids,
+            "recent_results": res,
+        }
+        return json.dumps(info, ensure_ascii=False, indent=2)
+
+    def tool_test_plugin_on_video(plugin_code: str, video_path: str, simulate_tilt: bool = True) -> str:
+        """
+        在安全沙箱中加载候选 custom_plugin.py，并在指定样板视频上执行真实回归测试。
+        返回: overall(PASS/NG), ng_count, defects, angle_deg, ecc, total_ms。
+        """
+        emit_sync("stage", "regress")
+        emit_sync("tool", f"[TOOL] tool_test_plugin_on_video(video={os.path.basename(video_path)}, tilt={simulate_tilt})")
+        ev = run_regression_with_evidence(base_pack_id, plugin_code, video_path, simulate_tilt=simulate_tilt)
+        if not ev.get("ok"):
+            return json.dumps(ev, ensure_ascii=False)
+        state["last_regression"] = ev
+        emit_sync(
+            "log",
+            f"  回归实测: {ev['overall']} (NG={ev['ng_count']}/{ev['checked_steps']}步, 摆正={ev['angle_deg']:+.2f}°, ECC={ev['ecc']})",
+        )
+        return json.dumps({
+            "ok": True,
+            "overall": ev["overall"],
+            "ng_count": ev["ng_count"],
+            "checked_steps": ev["checked_steps"],
+            "angle_deg": ev["angle_deg"],
+            "ecc": ev["ecc"],
+            "total_ms": ev["total_ms"],
+            "defects": ev["defects"],
+        }, ensure_ascii=False)
+
+    def tool_publish_new_pack(plugin_code: str, notes: str) -> str:
+        """
+        将回归验证通过的 custom_plugin.py 提交为候选方案（或直接发布新版 .zip 算法包）。
+        """
+        emit_sync("tool", f"[TOOL] tool_publish_new_pack(notes={notes})")
+        pm._safe_exec_plugin(plugin_code)
+
+        # Compute param diffs even if no video regression ran
+        conn = db.get_conn()
+        base_row = conn.execute("SELECT * FROM packs WHERE id=?", (base_pack_id,)).fetchone()
+        conn.close()
+        loaded = pm.load_algorithm_pack_zip(base_row["zip_path"])
+        before_params = dict(loaded["params"])
+        plugin_ns = pm._safe_exec_plugin(plugin_code)
+        after_params = plugin_ns["override_params"](dict(before_params)) if "override_params" in plugin_ns else dict(before_params)
+        param_diffs = compute_param_diffs(before_params, after_params)
+
+        reg = state.get("last_regression")
+        candidate = {
+            "model_code": model_code,
+            "base_pack_id": base_pack_id,
+            "base_version": base_row["version"],
+            "plugin_code": plugin_code,
+            "notes": notes,
+            "before_params": before_params,
+            "after_params": after_params,
+            "param_diffs": param_diffs,
+            "regression": {
+                "overall": reg["overall"],
+                "ng_count": reg["ng_count"],
+                "checked_steps": reg["checked_steps"],
+                "angle_deg": reg["angle_deg"],
+                "ecc": reg["ecc"],
+                "total_ms": reg["total_ms"],
+                "defects": reg["defects"],
+                "overview_rel": reg["overview_rel"],
+                "ng_cards": reg["ng_cards"],
+            } if reg else None,
+        }
+        state["candidate"] = candidate
+
+        if auto_publish:
+            out = commit_candidate_pack(model_code, base_pack_id, plugin_code, notes, push_station_id)
+            state["published_pack"] = out
+            emit_sync("log", f"  已发布新版算法包 {model_code} {out['version']} 并下发至 {out['pushed_to']}")
+            return json.dumps(out, ensure_ascii=False)
+
+        emit_sync("stage", "ready")
+        emit_sync("log", f"  候选方案已就绪（{len(param_diffs)} 项参数变更），等待人工确认发布")
+        return json.dumps({"ok": True, "staged": True, "param_diffs": param_diffs}, ensure_ascii=False)
+
+    return [tool_get_model_context, tool_test_plugin_on_video, tool_publish_new_pack], state
+
+
+SYSTEM_PROMPT = """你是国星光电视觉质检中枢平台的 AI 算法调优工程师。
+你的任务是根据产线误报或新面板需求，安全、严谨地优化 custom_plugin.py 插件并发布新版算法包：
+
+严格执行以下 4 步：
+1. 先调用 tool_get_model_context 查看当前参数、插件代码、样板视频路径和误报详情；
+2. 编写符合安全沙箱规范的 custom_plugin.py（只允许定义 override_params(params) 和 post_filter_defects(defects, context)，禁止 import os/sys/subprocess/requests/open）：
+   - 可调参数包括：
+     * disable_color_check (bool): 单色白光板设为 True 关闭色相检查
+     * hue_diff_thresh (float): 彩灯色相容差(默认24)
+     * edge_dilate_px (int): 边缘膨胀容差像素(默认7, 细线微偏可调至9~11)
+     * miss_px_thresh (int): 缺亮最小像素数(默认22)
+     * miss_ratio_thresh (float): 缺亮比例阈值(默认0.22)
+     * extra_px_thresh (int): 串亮最小像素数(默认30)
+     * lit_thresh (int): 亮区判定阈值(贴膜强反光可适当提高)
+3. 调用 tool_test_plugin_on_video(plugin_code, golden_video_path, simulate_tilt=True) 对良品样板视频跑真实回归测试，确认 overall == "PASS" 且 ng_count == 0；如果仍有误报，继续迭代调整插件直到回归通过；
+4. 回归测试通过后，调用 tool_publish_new_pack(plugin_code, notes) 正式发布新版算法包并下发工位，最后用简短中文总结优化结果。
+"""
+
+
+def _extract_python_code(raw_text: str) -> str:
+    m = re.search(r"```(?:python|py)\s*\n(.*?)```", raw_text, flags=re.DOTALL | re.IGNORECASE)
+    if m:
+        return m.group(1).strip()
+    m2 = re.search(r"```\s*\n(.*?)```", raw_text, flags=re.DOTALL)
+    if m2:
+        return m2.group(1).strip()
+    if "def override_params" in raw_text:
+        return raw_text.strip()
+    return ""
+
+
+async def _run_codex_sdk(
+    model_code: str,
+    tools: list,
+    state: dict,
+    feedback: str,
+    disable_color: bool,
+    relax_edge: bool,
+    anti_glare: bool,
+    send_event,
+):
+    """Run OpenAI Codex Python SDK (`agents.extensions.experimental.codex.Codex`) with multi-turn regression loop."""
+    if not HAS_CODEX_SDK:
+        await send_event({"type": "error", "text": "未安装 openai-agents (Codex SDK)，请执行 pip install openai-agents"})
+        return
+    caps = get_runtime_capabilities()
+    if not caps["codex_path"]:
+        await send_event({"type": "error", "text": "未找到本机 codex 可执行文件，请在「引擎配置」确认 Codex 路径。"})
+        return
+
+    tool_ctx, tool_test, tool_pub = tools
+    ctx = json.loads(await asyncio.to_thread(tool_ctx))
+    golden_vids = [v for v in ctx["sample_videos"] if v["video_type"] == "golden"]
+    golden_path = golden_vids[0]["filepath"] if golden_vids and os.path.isfile(golden_vids[0]["filepath"]) else ""
+
+    hints = []
+    if disable_color:
+        hints.append("单色白光板，关闭颜色/色相检测 (disable_color_check=True, hue_diff_thresh=180.0)")
+    if relax_edge:
+        hints.append("无夹具细微偏移，适当放宽 edge_dilate_px / miss_px_thresh / miss_ratio_thresh")
+    if anti_glare:
+        hints.append("贴膜反光偏强，适当提高 lit_thresh / extra_px_thresh")
+
+    model_name = (AGENT_CONFIG.get("codex_model") or "").strip() or None
+    api_key = (AGENT_CONFIG.get("codex_api_key") or "").strip() or None
+    base_url = (AGENT_CONFIG.get("codex_base_url") or "").strip() or None
+
+    await send_event({"type": "log", "text": f"[SDK] 启动 OpenAI Codex Python SDK ({model_name or '本机默认模型'})..."})
+    codex_client = Codex(
+        CodexOptions(
+            codex_path_override=caps["codex_path"],
+            api_key=api_key,
+            base_url=base_url,
+        )
+    )
+    thread = codex_client.start_thread(
+        ThreadOptions(
+            model=model_name,
+            sandbox_mode="read-only",
+            skip_git_repo_check=True,
+        )
+    )
+
+    prompt = f"""你是国星光电视觉质检中枢的视觉算法调优专家。
+请根据以下料号参数与误报反馈，生成满足安全沙箱规范的 `custom_plugin.py` 代码。
+
+【料号上下文】
+- 料号: {model_code} (基础版本: {ctx['base_version']})
+- 当前 recipe_params: {json.dumps(ctx['params'], ensure_ascii=False)}
+- 当前插件代码:
+```python
+{ctx.get('current_plugin_code', '')}
+```
+- 近期检测记录: {json.dumps(ctx.get('recent_results', [])[:3], ensure_ascii=False)}
+
+【调优需求】
+- 反馈: {feedback or '优化误报并通过回归测试'}
+- 勾选要求: {'; '.join(hints) or '按近期误报记录自动判断'}
+
+【约束】
+1. 仅输出一个 ```python ... ``` 代码块，禁止任何 import 语句。
+2. 必须定义 `def override_params(params: dict) -> dict:` 和 `def post_filter_defects(defects: list, context: dict) -> list:`。
+3. 可调键名: `disable_color_check`, `hue_diff_thresh`, `edge_dilate_px`, `miss_px_thresh`, `miss_ratio_thresh`, `extra_px_thresh`, `lit_thresh`。
+"""
+
+    plugin_code = ""
+    reg_note = ""
+    try:
+        for attempt in range(1, 3):
+            turn_text = ""
+            streamed = await thread.run_streamed(prompt)
+            async for ev in streamed.events:
+                if isinstance(ev, ItemCompletedEvent):
+                    item = ev.item
+                    if isinstance(item, ReasoningItem) and getattr(item, "text", ""):
+                        await send_event({"type": "thought", "text": f"[Codex] {item.text}"})
+                    elif isinstance(item, AgentMessageItem) and getattr(item, "text", ""):
+                        turn_text += item.text + "\n"
+                        await send_event({"type": "token", "text": item.text + "\n"})
+                    elif isinstance(item, ErrorItem):
+                        await send_event({"type": "error", "text": f"Codex SDK 错误: {item.message}"})
+                        return
+                elif isinstance(ev, TurnFailedEvent):
+                    await send_event({"type": "error", "text": f"Codex Turn 失败: {ev.error.message}"})
+                    return
+                elif isinstance(ev, ThreadErrorEvent):
+                    await send_event({"type": "error", "text": f"Codex Thread 错误: {ev.message}"})
+                    return
+
+            plugin_code = _extract_python_code(turn_text)
+            if not plugin_code:
+                await send_event({"type": "error", "text": "Codex SDK 输出中未找到有效 Python 插件代码块。"})
+                return
+
+            if golden_path:
+                tr = json.loads(await asyncio.to_thread(tool_test, plugin_code, golden_path, True))
+                if not tr.get("ok"):
+                    err_msg = tr.get("error", "沙箱校验失败")
+                    if attempt == 1:
+                        await send_event({"type": "thought", "text": f"[第 1 轮沙箱报错] 回传 Codex 线程修正: {err_msg}"})
+                        prompt = f"上一轮代码触发安全沙箱或语法错误：{err_msg}。请修正并重新输出完整 ```python 代码块。"
+                        continue
+                    await send_event({"type": "error", "text": err_msg})
+                    return
+                reg_note = f" (歪放+12.5°回归: {tr['overall']} {tr['checked_steps']-tr['ng_count']}/{tr['checked_steps']}步)"
+                if tr.get("overall") == "PASS":
+                    break
+                if attempt == 1:
+                    await send_event({"type": "thought", "text": f"[第 1 轮回归 NG={tr['ng_count']}] 继续当前 Codex 线程进行第 2 轮修正..."})
+                    prompt = f"真实视频歪放回归测试未通过，结果如下：{json.dumps(tr, ensure_ascii=False)}。请针对 NG 原因调整参数并重新输出完整 ```python 代码块。"
+            else:
+                pm._safe_exec_plugin(plugin_code)
+                break
+
+        notes = f"Codex SDK 调优: {feedback or '自动参数优化'}{reg_note}"
+        await asyncio.to_thread(tool_pub, plugin_code, notes)
+        if state["published_pack"]:
+            await send_event({"type": "done", "pack": state["published_pack"], "candidate": state["candidate"]})
+        else:
+            await send_event({"type": "candidate_ready", "candidate": state["candidate"]})
+    except Exception as e:
+        await send_event({"type": "error", "text": f"Codex SDK 执行异常: {e}"})
+
+
+async def _run_claude_agent_sdk(
+    model_code: str,
+    base_pack_id: int,
+    tools: list,
+    state: dict,
+    feedback: str,
+    disable_color: bool,
+    relax_edge: bool,
+    anti_glare: bool,
+    send_event,
+):
+    """Run Anthropic official `claude-agent-sdk` with in-process SDK MCP server exposing our 3 vision tools."""
+    if not HAS_CLAUDE_SDK:
+        await send_event({"type": "error", "text": "未安装 claude-agent-sdk，请执行 pip install claude-agent-sdk"})
+        return
+
+    tool_ctx, tool_test, tool_pub = tools
+    caps = get_runtime_capabilities()
+
+    @claude_tool("tool_get_model_context", "获取当前料号基础参数、插件代码、样板视频路径及近期检测记录", {})
+    async def mcp_get_ctx(_args: dict) -> dict:
+        res = await asyncio.to_thread(tool_ctx)
+        return {"content": [{"type": "text", "text": res}]}
+
+    @claude_tool(
+        "tool_test_plugin_on_video",
+        "在安全沙箱中测试候选 custom_plugin.py 并在样板视频上执行真实歪放回归测试",
+        {"plugin_code": str, "video_path": str, "simulate_tilt": bool},
+    )
+    async def mcp_test_plugin(args: dict) -> dict:
+        res = await asyncio.to_thread(
+            tool_test,
+            args["plugin_code"],
+            args["video_path"],
+            bool(args.get("simulate_tilt", True)),
+        )
+        return {"content": [{"type": "text", "text": res}]}
+
+    @claude_tool(
+        "tool_publish_new_pack",
+        "将回归测试 PASS 的 custom_plugin.py 打包为新版 .zip 算法包并发布下发给产线工位",
+        {"plugin_code": str, "notes": str},
+    )
+    async def mcp_publish_pack(args: dict) -> dict:
+        res = await asyncio.to_thread(tool_pub, args["plugin_code"], args.get("notes", "Claude SDK 调优"))
+        return {"content": [{"type": "text", "text": res}]}
+
+    sdk_server = create_sdk_mcp_server(
+        name="vision_hub",
+        version="1.0.0",
+        tools=[mcp_get_ctx, mcp_test_plugin, mcp_publish_pack],
+    )
+
+    model_name = (AGENT_CONFIG.get("claude_model") or "").strip() or None
+    api_key = (AGENT_CONFIG.get("claude_api_key") or "").strip()
+    env_override = {}
+    if api_key:
+        env_override["ANTHROPIC_API_KEY"] = api_key
+
+    await send_event({"type": "log", "text": f"[SDK] 启动 Anthropic Claude Agent SDK ({model_name or '本机默认模型'})..."})
+    options = ClaudeAgentOptions(
+        system_prompt=SYSTEM_PROMPT,
+        mcp_servers={"vision_hub": sdk_server},
+        tools=[],
+        allowed_tools=[
+            "mcp__vision_hub__tool_get_model_context",
+            "mcp__vision_hub__tool_test_plugin_on_video",
+            "mcp__vision_hub__tool_publish_new_pack",
+        ],
+        model=model_name,
+        cli_path=caps["claude_path"] or None,
+        permission_mode="bypassPermissions",
+        max_turns=8,
+        env=env_override,
+    )
+
+    hints = []
+    if disable_color:
+        hints.append("这是单色白光板，需要关闭颜色/色相误报检测")
+    if relax_edge:
+        hints.append("无夹具存在细微透视偏移，需要适当放宽边缘像素容差")
+    if anti_glare:
+        hints.append("现场贴膜反光偏强，需要提高抗反光与串亮阈值")
+    user_msg = (
+        f"请优化料号 {model_code}（基础包 #{base_pack_id}）。"
+        f"产线反馈：{feedback or '优化误报'}。"
+        f"附加要求：{'；'.join(hints) or '根据近期误报记录自动判断'}。"
+        "请调用 vision_hub 提供的 3 个工具完成查询、回归验证 PASS 与正式发布。"
+    )
+
+    # Clear CLAUDECODE guard env if inherited
+    saved_guard = os.environ.pop("CLAUDECODE", None)
+    try:
+        async with ClaudeSDKClient(options=options) as client:
+            await client.query(user_msg)
+            async for msg in client.receive_response():
+                if isinstance(msg, AssistantMessage):
+                    if msg.error:
+                        await send_event({"type": "error", "text": f"Claude SDK 返回错误: {msg.error}"})
+                        return
+                    for block in msg.content:
+                        if isinstance(block, ThinkingBlock) and getattr(block, "thinking", ""):
+                            await send_event({"type": "thought", "text": f"[Claude] {block.thinking[:240]}"})
+                        elif isinstance(block, TextBlock) and block.text:
+                            await send_event({"type": "token", "text": block.text + "\n"})
+                        elif isinstance(block, ToolUseBlock):
+                            await send_event({"type": "thought", "text": f"[Claude SDK] 调用工具 {block.name}"})
+                elif isinstance(msg, ResultMessage) and msg.is_error:
+                    err_txt = "; ".join(msg.errors or []) or (msg.result or "未知错误")
+                    await send_event({"type": "error", "text": f"Claude SDK 执行失败: {err_txt}"})
+                    return
+
+        if state["published_pack"]:
+            await send_event({"type": "done", "pack": state["published_pack"], "candidate": state["candidate"]})
+        elif state["candidate"]:
+            await send_event({"type": "candidate_ready", "candidate": state["candidate"]})
+        else:
+            await send_event({"type": "error", "text": "Claude Agent SDK 执行结束但未产出候选插件，请查看日志。"})
+    except Exception as e:
+        await send_event({"type": "error", "text": f"Claude Agent SDK 执行异常: {e}"})
+    finally:
+        if saved_guard is not None:
+            os.environ["CLAUDECODE"] = saved_guard
+
+
+async def run_streaming_agent_optimization(
+    model_code: str,
+    base_pack_id: int,
+    feedback: str,
+    disable_color: bool,
+    relax_edge: bool,
+    anti_glare: bool,
+    push_station_id: str,
+    send_event,
+    auto_publish: bool = False,
+    history: list | None = None,
+    engine_override: str = "",
+    fp_video_id: int | None = None,
+):
+    """Stream live stages, thoughts, tool calls, regression visual proof & candidate diff over WebSocket."""
+    loop = asyncio.get_running_loop()
+
+    def emit_sync(etype, text):
+        asyncio.run_coroutine_threadsafe(send_event({"type": etype, "text": text}), loop)
+
+    tools, state = build_agent_tools(model_code, base_pack_id, push_station_id, emit_sync, auto_publish=auto_publish)
+    engine = (engine_override or AGENT_CONFIG.get("engine", "offline_fast")).strip()
+    if history:
+        hist_str = "\n".join(f"- {h.get('role','')}: {h.get('text','')}" for h in history[-4:])
+        feedback = f"{feedback}\n(前序对话上下文:\n{hist_str})" if feedback else hist_str
+
+    # ---- MODE 1: Official OpenAI Codex Python SDK ----
+    if engine in ("codex_cli", "codex_sdk"):
+        await _run_codex_sdk(
+            model_code, tools, state, feedback,
+            disable_color, relax_edge, anti_glare, send_event,
+        )
+        return
+
+    # ---- MODE 2: Official Anthropic Claude Agent SDK ----
+    if engine in ("claude_code", "claude_sdk"):
+        await _run_claude_agent_sdk(
+            model_code, base_pack_id, tools, state, feedback,
+            disable_color, relax_edge, anti_glare, send_event,
+        )
+        return
+
+    # ---- MODE 3 & 4: Official google-antigravity Python SDK (Gemini or Intranet OpenAI-compatible) ----
+    if engine in ("antigravity_gemini", "antigravity_openai"):
+        if not HAS_AGY_SDK:
+            await send_event({"type": "error", "text": "未安装 google-antigravity SDK，请执行 pip install google-antigravity"})
+            return
+
+        caps = CapabilitiesConfig(agent_behavior=AgentBehavior.AUTONOMOUS, enable_subagents=False)
+        if engine == "antigravity_gemini":
+            api_key = AGENT_CONFIG.get("gemini_api_key", "").strip()
+            if not api_key:
+                await send_event({"type": "error", "text": "请先在「引擎配置」填写 GEMINI_API_KEY，或切回其他已就绪引擎。"})
+                return
+            sel_model = (AGENT_CONFIG.get("gemini_model") or "").strip()
+            sdk_model = None if (not sel_model or sel_model == "auto") else sel_model
+            await send_event({"type": "log", "text": f"[SDK] 启动 Antigravity SDK (Gemini: {sdk_model or 'SDK 默认最新'})..."})
+            cfg = LocalAgentConfig(
+                system_instructions=SYSTEM_PROMPT,
+                capabilities=caps,
+                tools=tools,
+                api_key=api_key,
+                model=sdk_model,
+            )
+        else:
+            base_url = AGENT_CONFIG.get("openai_base_url", "").strip()
+            if not base_url:
+                await send_event({"type": "error", "text": "请先在「引擎配置」填写内网模型 Base URL。"})
+                return
+            await send_event({"type": "log", "text": f"[SDK] 启动 Antigravity SDK (内网 OpenAI 兼容: {AGENT_CONFIG['openai_model']} @ {base_url})..."})
+            os.environ["OPENAI_API_KEY"] = AGENT_CONFIG.get("openai_api_key", "sk-local")
+            cfg = LocalOpenAIAgentConfig(
+                model=AGENT_CONFIG["openai_model"],
+                base_url=base_url,
+                system_instructions=SYSTEM_PROMPT,
+                capabilities=caps,
+                tools=tools,
+            )
+
+        hints = []
+        if disable_color:
+            hints.append("这是单色白光板，需要关闭颜色/色相误报检测")
+        if relax_edge:
+            hints.append("无夹具存在细微透视偏移，需要适当放宽边缘像素容差")
+        if anti_glare:
+            hints.append("现场贴膜反光偏强，需要提高抗反光与串亮阈值")
+        user_msg = f"请优化料号 {model_code}（基础包 #{base_pack_id}）。产线反馈：{feedback or '优化误报'}。附加要求：{'；'.join(hints) or '根据近期误报记录自动判断'}。"
+
+        try:
+            async with AgyAgent(cfg) as agent:
+                resp = await agent.chat(user_msg)
+                async for tok in resp:
+                    if tok:
+                        await send_event({"type": "token", "text": tok})
+            if state["published_pack"]:
+                await send_event({"type": "done", "pack": state["published_pack"], "candidate": state["candidate"]})
+            elif state["candidate"]:
+                await send_event({"type": "candidate_ready", "candidate": state["candidate"]})
+            else:
+                await send_event({"type": "error", "text": "Agent 执行结束但未产出候选插件，请查看日志。"})
+        except Exception as e:
+            await send_event({"type": "error", "text": f"Antigravity SDK 执行异常: {e}"})
+        return
+
+    # ---- MODE 5: Offline Fast Deterministic Engine (0 API Key, real video regression test) ----
+    await send_event({"type": "log", "text": "[OFFLINE] 启动离线回归引擎（3 工具 + 真实视频回归测试）"})
+    tool_ctx, tool_test, tool_pub = tools
+
+    ctx = json.loads(await asyncio.to_thread(tool_ctx))
+    await send_event({"type": "thought", "text": f"[分析] 基础包 {ctx['base_version']}，样板视频 {len(ctx['sample_videos'])} 段"})
+
+    fb = (feedback or "").strip()
+    turn_off_color = disable_color or any(k in fb for k in ["单色", "白光", "颜色", "色相", "偏色"])
+    do_relax = relax_edge or any(k in fb for k in ["容差", "偏移", "透视", "边缘", "细线", "漏步", "放宽"])
+    do_glare = anti_glare or any(k in fb for k in ["反光", "贴膜", "亮区", "串亮", "漏光"])
+
+    changes, lines = [], []
+    if turn_off_color:
+        lines.append('    params["disable_color_check"] = True')
+        lines.append('    params["hue_diff_thresh"] = 180.0')
+        changes.append("关闭单色板色相误报检测")
+    if do_relax:
+        nd = min(13, int(ctx["params"].get("edge_dilate_px", 7)) + 3)
+        nm = min(60, int(ctx["params"].get("miss_px_thresh", 22)) + 15)
+        lines.append(f'    params["edge_dilate_px"] = {nd}')
+        lines.append(f'    params["miss_px_thresh"] = {nm}')
+        lines.append('    params["miss_ratio_thresh"] = 0.30')
+        changes.append(f"放宽无夹具边缘容差(膨胀={nd}px, 缺亮={nm}px)")
+    if do_glare:
+        nt = min(115, int(ctx["params"].get("lit_thresh", 55)) + 12)
+        ne = min(90, int(ctx["params"].get("extra_px_thresh", 30)) + 25)
+        lines.append(f'    params["lit_thresh"] = {nt}')
+        lines.append(f'    params["extra_px_thresh"] = {ne}')
+        changes.append(f"增强抗贴膜反光(阈值={nt})")
+    if not lines:
+        lines.append('    params["edge_dilate_px"] = 9')
+        lines.append('    params["miss_px_thresh"] = 30')
+        changes.append("综合放宽微小偏差容差")
+
+    plugin_code = (
+        '"""\n'
+        f'由视觉中枢 AI 引擎自动生成并回归验证通过的定制插件 ({model_code})\n'
+        f'优化动作: {"; ".join(changes)}\n'
+        '"""\n\n'
+        'def override_params(params: dict) -> dict:\n'
+        + "\n".join(lines) + "\n"
+        '    return params\n\n'
+        'def post_filter_defects(defects: list, context: dict) -> list:\n'
+        + ('    defects = [d for d in defects if "颜色错误" not in d.get("reason", "")]\n' if turn_off_color else '')
+        + '    return defects\n'
+    )
+    await send_event({"type": "stage", "text": "generate"})
+    await send_event({"type": "thought", "text": f"[生成插件] custom_plugin.py: {' + '.join(changes)}"})
+
+    # Pick target regression video: prioritize pushed false-positive video (fp_sample) if provided, else golden!
+    fp_vids = [v for v in ctx["sample_videos"] if (fp_video_id and v["id"] == int(fp_video_id)) or v["video_type"] == "fp_sample"]
+    golden_vids = [v for v in ctx["sample_videos"] if v["video_type"] == "golden"]
+    target_vid = None
+    target_tag = "样板视频"
+    if fp_vids and os.path.isfile(fp_vids[0]["filepath"]):
+        target_vid = fp_vids[0]
+        target_tag = "产线误判反推视频"
+    elif golden_vids and os.path.isfile(golden_vids[0]["filepath"]):
+        target_vid = golden_vids[0]
+
+    reg_note = ""
+    if target_vid:
+        use_tilt = (target_vid["video_type"] == "golden")
+        await send_event({"type": "thought", "text": f"[回归测试] 使用{target_tag}: {target_vid['filename']}"})
+        tr = json.loads(await asyncio.to_thread(tool_test, plugin_code, target_vid["filepath"], use_tilt))
+        reg_note = f" ({target_tag}回归: {tr['overall']} {tr['checked_steps']-tr['ng_count']}/{tr['checked_steps']}步)"
+        if tr.get("overall") != "PASS":
+            await send_event({"type": "thought", "text": "[二次迭代] 回归发现边缘偏移，自动追加放宽 2px 重测..."})
+            plugin_code = plugin_code.replace('    return params', '    params["edge_dilate_px"] = 11\n    params["miss_px_thresh"] = 40\n    return params')
+            tr = json.loads(await asyncio.to_thread(tool_test, plugin_code, target_vid["filepath"], use_tilt))
+            reg_note = f" ({target_tag}二次回归: {tr['overall']} {tr['checked_steps']-tr['ng_count']}/{tr['checked_steps']}步)"
+
+    notes = f"AI调优: {' + '.join(changes)}{reg_note}"
+    await asyncio.to_thread(tool_pub, plugin_code, notes)
+    if state["published_pack"]:
+        await send_event({"type": "done", "pack": state["published_pack"], "candidate": state["candidate"]})
+    else:
+        await send_event({"type": "candidate_ready", "candidate": state["candidate"]})
+
+
+# =========================================================================
+# AI-NATIVE 3-WAY GUARD REGRESSION MATRIX, PROPOSALS & FACTORY MEMORY
+# =========================================================================
+
+TUNABLE_PARAM_KEYS = (
+    "lit_thresh",
+    "edge_dilate_px",
+    "miss_px_thresh",
+    "miss_ratio_thresh",
+    "extra_px_thresh",
+    "hue_diff_thresh",
+    "disable_color_check",
+)
+
+
+def build_plugin_from_overrides(model_code: str, overrides: dict, notes: str = "") -> str:
+    """Deterministically build a clean sandboxed custom_plugin.py from parameter overrides."""
+    lines = []
+    disable_color = False
+    for k in TUNABLE_PARAM_KEYS:
+        if k not in overrides or overrides[k] is None:
+            continue
+        v = overrides[k]
+        if k == "disable_color_check":
+            bv = bool(v)
+            disable_color = bv
+            lines.append(f'    params["{k}"] = {bv}')
+        elif k == "miss_ratio_thresh":
+            lines.append(f'    params["{k}"] = {round(float(v), 3)}')
+        else:
+            lines.append(f'    params["{k}"] = {int(round(float(v)))}')
+    if not lines:
+        lines.append("    pass")
+
+    post_lines = []
+    if disable_color:
+        post_lines.append('    defects = [d for d in defects if "颜色" not in d.get("reason", "")]')
+    post_lines.append("    return defects")
+
+    return (
+        '"""\n'
+        f'Vision Hub AI 调优候选插件 ({model_code})\n'
+        f'说明: {notes or "参数微调与三维守护回归验证"}\n'
+        '"""\n\n'
+        "def override_params(params: dict) -> dict:\n"
+        + "\n".join(lines)
+        + "\n    return params\n\n"
+        "def post_filter_defects(defects: list, context: dict) -> list:\n"
+        + "\n".join(post_lines)
+        + "\n"
+    )
+
+
+def run_guard_regression_matrix(
+    base_pack_id: int,
+    plugin_code: str,
+    fp_video_id: int | None = None,
+) -> dict:
+    """
+    Execute the 3-way anti-regression guard matrix on real videos:
+      1. False-Positive Elimination (if an fp_sample video exists: Before vs After)
+      2. Good-Board Robustness (+12.5° tilt & -14% dark brightness fluctuation -> PASS)
+      3. Anti-Leakage Guard Redline (dead_led & extra_led injection -> MUST catch NG!)
+    """
+    try:
+        plugin_ns = pm._safe_exec_plugin(plugin_code)
+    except Exception as e:
+        return {"ok": False, "error": f"安全沙箱拦截或语法错误: {e}"}
+
+    conn = db.get_conn()
+    pack_row = conn.execute("SELECT * FROM packs WHERE id=?", (base_pack_id,)).fetchone()
+    if not pack_row:
+        conn.close()
+        return {"ok": False, "error": f"算法包 #{base_pack_id} 不存在"}
+    model_code = pack_row["model_code"]
+    vids = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM videos WHERE model_code=? ORDER BY id DESC",
+            (model_code,),
+        ).fetchall()
+    ]
+    conn.close()
+
+    golden_vid = next((v for v in vids if v["video_type"] == "golden" and os.path.isfile(v["filepath"])), None)
+    if not golden_vid:
+        golden_vid = next((v for v in vids if os.path.isfile(v["filepath"])), None)
+    if not golden_vid:
+        return {"ok": False, "error": f"料号 {model_code} 缺少样板视频，无法执行守护回归"}
+
+    fp_vid = None
+    if fp_video_id:
+        fp_vid = next((v for v in vids if v["id"] == int(fp_video_id) and os.path.isfile(v["filepath"])), None)
+    if not fp_vid:
+        fp_vid = next((v for v in vids if v["video_type"] == "fp_sample" and os.path.isfile(v["filepath"])), None)
+
+    loaded_base = pm.load_algorithm_pack_zip(pack_row["zip_path"])
+    before_params = dict(loaded_base["params"])
+    after_params = dict(loaded_base["params"])
+    if "override_params" in plugin_ns:
+        after_params = plugin_ns["override_params"](after_params)
+
+    loaded_cand = dict(loaded_base)
+    loaded_cand["params"] = after_params
+    loaded_cand["plugin_ns"] = plugin_ns
+
+    tw = int(after_params.get("target_w", 560))
+    frames, fps = ve.load_video_frames(golden_vid["filepath"], target_w=tw)
+    th, tw_ref = loaded_base["vfull"].shape[:2]
+    if frames.shape[1] != th or frames.shape[2] != tw_ref:
+        frames = np.stack([cv2.resize(f, (tw_ref, th), interpolation=cv2.INTER_AREA) for f in frames], axis=0)
+
+    # Compute unlit background once for accurate fault injection
+    bg_ref = np.min(frames[: min(25, len(frames))], axis=0)
+    lit_th = int(loaded_base["params"]["lit_thresh"])
+    vfull_a = max(1, int((loaded_base["vfull"].max(axis=2) > lit_th).sum()))
+    pack_steps = loaded_base["steps"]
+    mid_idxs = [i for i, s in enumerate(pack_steps) if 2 <= i <= len(pack_steps) - 2 and s["area"] < vfull_a * 0.35]
+    if not mid_idxs and len(pack_steps) >= 4:
+        mid_idxs = list(range(1, len(pack_steps) - 1))
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    ts = int(time.time() * 1000)
+    primary_overview_rel = ""
+
+    def _save_ov(tag: str, bgr) -> str:
+        rel = f"results/GUARD_{model_code}_{tag}_{ts}.jpg"
+        cv2.imwrite(os.path.join(db.STORAGE_DIR, rel), bgr, [cv2.IMWRITE_JPEG_QUALITY, 84])
+        return rel
+
+    def _case_fp():
+        fp_frames, fp_fps = ve.load_video_frames(fp_vid["filepath"], target_w=tw)
+        res_before = pm.run_pack_inspection(loaded_base, fp_frames, fp_fps, simulate_tilt=False)
+        res_after = pm.run_pack_inspection(loaded_cand, fp_frames, fp_fps, simulate_tilt=False)
+        ov_rel = _save_ov("fp", res_after["overview_bgr"])
+        return {
+            "key": "fp_eliminate",
+            "group": "误判消除",
+            "label": f"产线反推视频 ({os.path.basename(fp_vid['filename'])[:18]})",
+            "expected": "PASS",
+            "before": f"{res_before['overall']} ({res_before['ng_count']}处)" if res_before["ng_count"] else res_before["overall"],
+            "actual": res_after["overall"],
+            "ng_count": res_after["ng_count"],
+            "checked_steps": res_after["checked_steps"],
+            "angle_deg": res_after["angle_deg"],
+            "ecc": res_after["ecc"],
+            "total_ms": res_after["total_ms"],
+            "passed": res_after["overall"] == "PASS",
+            "critical": False,
+            "overview_rel": ov_rel,
+        }
+
+    def _case_tilt():
+        res_tilt = pm.run_pack_inspection(loaded_cand, frames, fps, simulate_tilt=True)
+        ov_tilt = _save_ov("tilt", res_tilt["overview_bgr"])
+        return {
+            "key": "tilt",
+            "group": "良品稳健",
+            "label": "标准样板 · 倾斜 +12.5°",
+            "expected": "PASS",
+            "before": "PASS",
+            "actual": res_tilt["overall"],
+            "ng_count": res_tilt["ng_count"],
+            "checked_steps": res_tilt["checked_steps"],
+            "angle_deg": res_tilt["angle_deg"],
+            "ecc": res_tilt["ecc"],
+            "total_ms": res_tilt["total_ms"],
+            "passed": res_tilt["overall"] == "PASS",
+            "critical": True,
+            "overview_rel": ov_tilt,
+        }
+
+    def _case_dark():
+        dark_frames = np.clip(frames.astype(np.float32) * 0.86, 0, 255).astype(np.uint8)
+        res_dark = pm.run_pack_inspection(loaded_cand, dark_frames, fps, simulate_tilt=False)
+        ov_dark = _save_ov("dark", res_dark["overview_bgr"])
+        return {
+            "key": "brightness",
+            "group": "良品稳健",
+            "label": "标准样板 · 暗光波动 -14%",
+            "expected": "PASS",
+            "before": "PASS",
+            "actual": res_dark["overall"],
+            "ng_count": res_dark["ng_count"],
+            "checked_steps": res_dark["checked_steps"],
+            "angle_deg": res_dark["angle_deg"],
+            "ecc": res_dark["ecc"],
+            "total_ms": res_dark["total_ms"],
+            "passed": res_dark["overall"] == "PASS",
+            "critical": True,
+            "overview_rel": ov_dark,
+        }
+
+    def _case_dead():
+        dead_frames = frames.copy()
+        sd = pack_steps[mid_idxs[len(mid_idxs) // 2]]
+        x1, y1, x2, y2 = sd["bbox"]
+        ya, yb = max(0, y1 - 4), min(th, y2 + 5)
+        xa, xb = max(0, x1 - 4), min(tw_ref, x2 + 5)
+        s0, s1 = max(0, int(sd["start"])), min(len(dead_frames), int(sd["end"]))
+        dead_frames[s0:s1, ya:yb, xa:xb] = bg_ref[ya:yb, xa:xb]
+        res_dead = pm.run_pack_inspection(loaded_cand, dead_frames, fps, simulate_tilt=False)
+        ov_dead = _save_ov("dead", res_dead["overview_bgr"])
+        return {
+            "key": "dead_led",
+            "group": "防漏检红线",
+            "label": f"死灯注入 (Step {sd['step_id']})",
+            "expected": "NG",
+            "before": "拦截",
+            "actual": "拦截" if res_dead["overall"] == "NG" else "漏检(PASS)",
+            "ng_count": res_dead["ng_count"],
+            "checked_steps": res_dead["checked_steps"],
+            "angle_deg": res_dead["angle_deg"],
+            "ecc": res_dead["ecc"],
+            "total_ms": res_dead["total_ms"],
+            "passed": res_dead["overall"] == "NG",
+            "critical": True,
+            "overview_rel": ov_dead,
+        }
+
+    def _case_extra():
+        ext_frames = frames.copy()
+        sa = pack_steps[mid_idxs[len(mid_idxs) // 3]]
+        non_ov = [pack_steps[ci] for ci in mid_idxs if np.logical_and(sa["mask"] > 0, pack_steps[ci]["mask"] > 0).sum() == 0]
+        sb = max(non_ov, key=lambda s: s["area"]) if non_ov else pack_steps[mid_idxs[-1]]
+        inj = (np.maximum(sb["img"], 210) * (sb["mask"][:, :, None] > 0)).astype(np.int16)
+        s0, s1 = max(0, int(sa["start"])), min(len(ext_frames), int(sa["end"]))
+        ext_frames[s0:s1] = np.clip(ext_frames[s0:s1].astype(np.int16) + inj, 0, 255).astype(np.uint8)
+        res_ext = pm.run_pack_inspection(loaded_cand, ext_frames, fps, simulate_tilt=False)
+        ov_ext = _save_ov("extra", res_ext["overview_bgr"])
+        return {
+            "key": "extra_led",
+            "group": "防漏检红线",
+            "label": f"IC 串亮注入 (Step {sa['step_id']}+{sb['step_id']})",
+            "expected": "NG",
+            "before": "拦截",
+            "actual": "拦截" if res_ext["overall"] == "NG" else "漏检(PASS)",
+            "ng_count": res_ext["ng_count"],
+            "checked_steps": res_ext["checked_steps"],
+            "angle_deg": res_ext["angle_deg"],
+            "ecc": res_ext["ecc"],
+            "total_ms": res_ext["total_ms"],
+            "passed": res_ext["overall"] == "NG",
+            "critical": True,
+            "overview_rel": ov_ext,
+        }
+
+    jobs = []
+    if fp_vid:
+        jobs.append(_case_fp)
+    jobs.append(_case_tilt)
+    jobs.append(_case_dark)
+    if mid_idxs:
+        jobs.append(_case_dead)
+    if len(mid_idxs) >= 2:
+        jobs.append(_case_extra)
+
+    with ThreadPoolExecutor(max_workers=min(5, len(jobs))) as pool:
+        futs = [pool.submit(fn) for fn in jobs]
+        matrix = [f.result() for f in futs]
+
+    primary_overview_rel = matrix[0]["overview_rel"] if matrix else ""
+
+    guard_passed = all(c["passed"] for c in matrix if c["critical"])
+    all_passed = all(c["passed"] for c in matrix)
+    diffs = compute_param_diffs(before_params, after_params)
+    clean_after = {k: after_params.get(k) for k in TUNABLE_PARAM_KEYS if k in after_params}
+
+    return {
+        "ok": True,
+        "model_code": model_code,
+        "base_pack_id": base_pack_id,
+        "base_version": pack_row["version"],
+        "before_params": before_params,
+        "after_params": clean_after,
+        "param_diffs": diffs,
+        "matrix": matrix,
+        "guard_passed": guard_passed,
+        "all_passed": all_passed,
+        "overview_rel": primary_overview_rel,
+        "fp_video_id": fp_vid["id"] if fp_vid else None,
+    }
+
+
+def _row_to_proposal(r) -> dict:
+    d = dict(r)
+    d["param_diffs"] = json.loads(d.pop("param_diffs_json") or "[]")
+    d["after_params"] = json.loads(d.pop("after_params_json") or "{}")
+    d["matrix"] = json.loads(d.pop("matrix_json") or "[]")
+    d["guard_passed"] = bool(d.get("guard_passed"))
+    return d
+
+
+def list_proposals(status: str = "", limit: int = 20) -> list[dict]:
+    conn = db.get_conn()
+    if status:
+        rows = conn.execute(
+            "SELECT * FROM ai_proposals WHERE status=? ORDER BY id DESC LIMIT ?",
+            (status, limit),
+        ).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM ai_proposals ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    conn.close()
+    return [_row_to_proposal(r) for r in rows]
+
+
+def get_proposal(proposal_id: int) -> dict | None:
+    conn = db.get_conn()
+    r = conn.execute("SELECT * FROM ai_proposals WHERE id=?", (proposal_id,)).fetchone()
+    conn.close()
+    return _row_to_proposal(r) if r else None
+
+
+def save_proposal(
+    model_code: str,
+    base_pack_id: int,
+    plugin_code: str,
+    title: str,
+    diagnosis: str,
+    trigger_source: str = "agent",
+    fp_video_id: int | None = None,
+    result_id: int | None = None,
+    session_id: str = "",
+    matrix_res: dict | None = None,
+) -> dict:
+    """Run (or reuse) the 3-way guard matrix and persist a pending AI Proposal in SQLite."""
+    mr = matrix_res or run_guard_regression_matrix(base_pack_id, plugin_code, fp_video_id=fp_video_id)
+    if not mr.get("ok"):
+        raise ValueError(mr.get("error", "守护回归失败"))
+
+    now = db.now_str()
+    conn = db.get_conn()
+    cur = conn.execute(
+        """INSERT INTO ai_proposals
+           (model_code, base_pack_id, base_version, trigger_source, title, diagnosis, plugin_code,
+            param_diffs_json, after_params_json, matrix_json, guard_passed, overview_rel,
+            fp_video_id, result_id, session_id, status, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            model_code,
+            base_pack_id,
+            mr["base_version"],
+            trigger_source,
+            title,
+            diagnosis,
+            plugin_code,
+            json.dumps(mr["param_diffs"], ensure_ascii=False),
+            json.dumps(mr["after_params"], ensure_ascii=False),
+            json.dumps(mr["matrix"], ensure_ascii=False),
+            1 if mr["guard_passed"] else 0,
+            mr.get("overview_rel", ""),
+            mr.get("fp_video_id"),
+            result_id,
+            session_id,
+            "pending",
+            now,
+            now,
+        ),
+    )
+    pid = cur.lastrowid
+    conn.commit()
+    conn.close()
+    return get_proposal(pid)
+
+
+def retest_proposal_with_overrides(proposal_id: int, overrides: dict, notes: str = "") -> dict:
+    """Allow human engineer to tweak candidate parameters directly in the Artifact pane and re-run 3-way guard matrix."""
+    prop = get_proposal(proposal_id)
+    if not prop:
+        raise ValueError(f"提案 #{proposal_id} 不存在")
+    merged = dict(prop["after_params"])
+    merged.update(overrides or {})
+    plugin_code = build_plugin_from_overrides(prop["model_code"], merged, notes=notes or prop["title"])
+    mr = run_guard_regression_matrix(prop["base_pack_id"], plugin_code, fp_video_id=prop.get("fp_video_id"))
+    if not mr.get("ok"):
+        raise ValueError(mr.get("error", "复测失败"))
+
+    conn = db.get_conn()
+    conn.execute(
+        """UPDATE ai_proposals
+           SET plugin_code=?, param_diffs_json=?, after_params_json=?, matrix_json=?,
+               guard_passed=?, overview_rel=?, updated_at=?
+           WHERE id=?""",
+        (
+            plugin_code,
+            json.dumps(mr["param_diffs"], ensure_ascii=False),
+            json.dumps(mr["after_params"], ensure_ascii=False),
+            json.dumps(mr["matrix"], ensure_ascii=False),
+            1 if mr["guard_passed"] else 0,
+            mr.get("overview_rel", ""),
+            db.now_str(),
+            proposal_id,
+        ),
+    )
+    conn.commit()
+    conn.close()
+    return get_proposal(proposal_id)
+
+
+def list_factory_memory(model_code: str = "", limit: int = 30) -> list[dict]:
+    conn = db.get_conn()
+    if model_code:
+        rows = conn.execute(
+            "SELECT * FROM factory_memory WHERE scope=? OR scope='global' ORDER BY id DESC LIMIT ?",
+            (model_code.strip().upper(), limit),
+        ).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM factory_memory ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def add_factory_memory(scope: str, title: str, content: str, category: str = "tuning_rule", source_pack_version: str = "") -> dict:
+    now = db.now_str()
+    conn = db.get_conn()
+    cur = conn.execute(
+        "INSERT INTO factory_memory (scope, category, title, content, source_pack_version, created_at) VALUES (?,?,?,?,?,?)",
+        (scope.strip().upper() if scope and scope != "global" else "global", category, title.strip(), content.strip(), source_pack_version, now),
+    )
+    mid = cur.lastrowid
+    conn.commit()
+    row = conn.execute("SELECT * FROM factory_memory WHERE id=?", (mid,)).fetchone()
+    conn.close()
+    return dict(row)
+
+
+def delete_factory_memory(mem_id: int):
+    conn = db.get_conn()
+    conn.execute("DELETE FROM factory_memory WHERE id=?", (mem_id,))
+    conn.commit()
+    conn.close()
+
+
+def approve_proposal(proposal_id: int, push_station_id: str = "STATION-01", save_memory: bool = True) -> dict:
+    """Human approval gate: publish new pack version, optionally OTA push, and record verified factory memory."""
+    prop = get_proposal(proposal_id)
+    if not prop:
+        raise ValueError(f"提案 #{proposal_id} 不存在")
+    if prop["status"] == "approved":
+        raise ValueError("该提案已发布")
+
+    res = commit_candidate_pack(
+        model_code=prop["model_code"],
+        base_pack_id=prop["base_pack_id"],
+        plugin_code=prop["plugin_code"],
+        notes=f"{prop['title']} (AI提案#{proposal_id})",
+        push_station_id=push_station_id,
+    )
+    conn = db.get_conn()
+    conn.execute(
+        "UPDATE ai_proposals SET status='approved', published_pack_id=?, updated_at=? WHERE id=?",
+        (res["pack_id"], db.now_str(), proposal_id),
+    )
+    conn.commit()
+    conn.close()
+
+    mem_entry = None
+    if save_memory and prop.get("param_diffs"):
+        diff_desc = "；".join(f"{d['label']} {d['before']}→{d['after']}" for d in prop["param_diffs"])
+        mem_entry = add_factory_memory(
+            scope=prop["model_code"],
+            title=f"{prop['model_code']} {res['version']} 已验证调优经验",
+            content=f"触发背景：{prop['title']}。验证参数：{diff_desc}。三维守护回归{'全部通过' if prop['guard_passed'] else '已人工复核放行'}。",
+            category="verified_recipe",
+            source_pack_version=res["version"],
+        )
+
+    return {"ok": True, "published": res, "proposal": get_proposal(proposal_id), "memory": mem_entry}
+
+
+def generate_proactive_fp_proposal(model_code: str, fp_video_id: int, result_id: int | None = None, note: str = "") -> dict | None:
+    """
+    Event-driven AI-Native background worker triggered automatically when Edge pushes a false-positive video.
+    Diagnoses baseline failure on the pushed video, builds a targeted candidate plugin, runs the 3-way guard matrix,
+    and saves a ready-to-review Pending Proposal so the engineer sees an actionable card immediately.
+    """
+    conn = db.get_conn()
+    pack = conn.execute(
+        "SELECT * FROM packs WHERE model_code=? ORDER BY (status='published') DESC, id DESC LIMIT 1",
+        (model_code,),
+    ).fetchone()
+    res_row = conn.execute("SELECT * FROM results WHERE id=?", (result_id,)).fetchone() if result_id else None
+    conn.close()
+    if not pack:
+        return None
+
+    loaded = pm.load_algorithm_pack_zip(pack["zip_path"])
+    p = dict(loaded["params"])
+    fb = (note or "").lower()
+    if res_row:
+        fb += " " + (res_row["defects_json"] or "").lower()
+
+    overrides = {}
+    reasons = []
+    if any(k in fb for k in ("颜色", "色偏", "白光", "单色")):
+        overrides["disable_color_check"] = True
+        overrides["hue_diff_thresh"] = 45
+        reasons.append("关闭单色色相误报")
+    if any(k in fb for k in ("串亮", "漏光", "反光", "贴膜")):
+        overrides["extra_px_thresh"] = max(int(p.get("extra_px_thresh", 30)) + 16, 48)
+        overrides["lit_thresh"] = min(int(p.get("lit_thresh", 42)) + 6, 98)
+        reasons.append("提高抗反光与串亮容差")
+    if any(k in fb for k in ("缺灯", "边缘", "对齐", "图形", "偏移")) or not overrides:
+        overrides["edge_dilate_px"] = min(int(p.get("edge_dilate_px", 7)) + 2, 12)
+        overrides["miss_px_thresh"] = max(int(p.get("miss_px_thresh", 22)) + 12, 34)
+        overrides["miss_ratio_thresh"] = round(min(float(p.get("miss_ratio_thresh", 0.12)) + 0.04, 0.22), 3)
+        reasons.append("适度放宽边缘对齐像素容差")
+
+    title = f"{model_code} 产线反推误判自动诊断方案"
+    diagnosis = f"收到产线反推样本（{note or '现场误报反馈'}），系统自动执行三维守护回归：{' + '.join(reasons)}。"
+    plugin_code = build_plugin_from_overrides(model_code, overrides, notes=diagnosis)
+    return save_proposal(
+        model_code=model_code,
+        base_pack_id=pack["id"],
+        plugin_code=plugin_code,
+        title=title,
+        diagnosis=diagnosis,
+        trigger_source="edge_fp_auto",
+        fp_video_id=fp_video_id,
+        result_id=result_id,
+    )

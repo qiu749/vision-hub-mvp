@@ -1,0 +1,13 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+python-multipart>=0.0.9
+websockets>=13.0
+opencv-python>=4.9.0
+numpy>=1.26.0
+pydantic>=2.7.0
+requests>=2.31.0
+
+# Optional AI Agent SDKs (Claude Code default)
+claude-agent-sdk>=0.2.0
+google-antigravity>=0.1.0
+openai-agents>=0.2.0

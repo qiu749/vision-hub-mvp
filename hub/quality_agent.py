@@ -1,0 +1,1052 @@
+"""
+Vision Hub AI-Native Unified Agent (Claude Code Kernel Default)
+Combines Quality Analytics + Multimodal Visual NG Diagnosis + 3-Way Guard Algorithm Tuning + Factory Memory
+into ONE cohesive Claude Code Agent with in-process MCP tools and live Artifact streaming.
+"""
+import os
+import re
+import time
+import json
+import uuid
+import asyncio
+from typing import Any
+
+from hub import db
+from hub import agent_runner
+from core import pack_manager as pm
+
+try:
+    from claude_agent_sdk import (
+        ClaudeSDKClient,
+        ClaudeAgentOptions,
+        AssistantMessage,
+        TextBlock,
+        ThinkingBlock,
+        ToolUseBlock,
+        ResultMessage,
+        StreamEvent,
+        tool as claude_tool,
+        create_sdk_mcp_server,
+    )
+    HAS_CLAUDE_SDK = True
+except Exception:
+    HAS_CLAUDE_SDK = False
+
+
+TOOL_LABELS = {
+    "get_factory_overview": "读取全厂良率与工位总览",
+    "query_inspection_results": "检索质检明细记录",
+    "analyze_defect_patterns": "聚类高频不良与步骤热点",
+    "get_model_packs_and_params": "读取料号算法包与阈值参数",
+    "inspect_ng_record_images": "调取 NG 抓拍图进行视觉归因",
+    "get_factory_memory": "检索工厂工艺经验记忆库",
+    "save_factory_memory": "沉淀工艺经验到记忆库",
+    "stage_tuning_proposal": "生成候选插件并跑三维防漏检守护回归",
+    "run_sql_readonly": "执行只读 SQL 质量查询",
+    "Read": "视觉看图检查板面抓拍",
+}
+
+AGENT_SYSTEM_PROMPT = """你是国星光电 Vision Hub 视觉质检中枢的 AI-Native 首席视觉质量与算法 Agent（基于 Claude Code 内核）。
+你同时掌管「全厂质量数据分析」「多模态看图辨真假缺陷」「算法参数/插件调优与三维防漏检回归」「工厂工艺记忆沉淀」四大职责。
+
+核心工作原则：
+1. **严格以事实为依据**：必须先调用 MCP 工具读取真实数据库与算法包，禁止编造任何数字、料号、SN 或步骤。
+2. **真看图辨真假缺陷（重要）**：当用户让你分析某条 NG 记录或判断真缺陷/误判时，先调用 `inspect_ng_record_images` 获取抓拍图本地路径，再使用 `Read` 工具**亲眼查看图片**，结合图像特征（灯珠是否全黑无光、是否存在面板贴膜反光、是否存在轻微边框偏移）给出明确判断。若是真死灯/真缺陷，**必须明确劝阻盲目调松参数**！
+3. **调优必须走三维守护闭环**：当用户明确要求调优某个料号、消除误判或修改阈值时：
+   - 先调用 `get_factory_memory` 与 `get_model_packs_and_params` 读取历史工艺经验与当前线上参数；
+   - 合理设定候选参数覆盖值（支持 `lit_thresh`, `edge_dilate_px`, `miss_px_thresh`, `miss_ratio_thresh`, `extra_px_thresh`, `hue_diff_thresh`, `disable_color_check`），调用 `stage_tuning_proposal`；
+   - 该工具会自动在真实视频上跑完**三维守护矩阵**（产线反推误判消除 + 倾斜/暗光稳健性 + 死灯/IC串亮防漏检红线），并把结果实时推到右侧审批面板，等待人工一键确认发布（禁止越权直接篡改产线）。
+   - 若防漏检红线失败（说明参数放太松导致死灯或串亮漏检），主动收紧参数再调一次 `stage_tuning_proposal` 直到红线通过或如实向工程师汇报风险！
+4. **结构化可视化输出（克制简洁，零 emoji）**：
+   - 使用清晰的中文 Markdown（标题、表格、加粗关键指标、简明行动建议）。
+   - 横向对比数据时可插入 `chart` 代码块：
+```chart
+{"title": "各料号直通良率 (%)", "unit": "%", "items": [{"label": "GREE-1864", "value": 85.0, "color": "blue"}]}
+```
+   - 当你在回答中引用了具体 NG 抓拍图（来自工具返回的 `image_url`）时，可插入 `gallery` 代码块把实拍图直接呈现在对话里：
+```gallery
+[{"url": "/api/files/results/xxx.jpg", "caption": "SN-01 · Step 14 缺灯"}]
+```
+5. 保持专业克制，禁止使用 emoji。
+"""
+
+
+# ---------------------------------------------------------------------------
+# Pure Python Tool Implementations
+# ---------------------------------------------------------------------------
+
+def _tool_get_factory_overview() -> dict:
+    conn = db.get_conn()
+    total = conn.execute("SELECT COUNT(*) FROM results").fetchone()[0]
+    pass_cnt = conn.execute("SELECT COUNT(*) FROM results WHERE overall='PASS'").fetchone()[0]
+    ng_cnt = total - pass_cnt
+    fp_cnt = conn.execute("SELECT COUNT(*) FROM results WHERE flagged_fp=1").fetchone()[0]
+    fp_vids = conn.execute("SELECT COUNT(*) FROM videos WHERE video_type='fp_sample'").fetchone()[0]
+    pending_props = conn.execute("SELECT COUNT(*) FROM ai_proposals WHERE status='pending'").fetchone()[0]
+    by_model = [dict(r) for r in conn.execute(
+        """SELECT model_code, COUNT(*) AS total,
+                  SUM(CASE WHEN overall='PASS' THEN 1 ELSE 0 END) AS pass_cnt,
+                  SUM(CASE WHEN overall='NG' THEN 1 ELSE 0 END) AS ng_cnt,
+                  SUM(CASE WHEN flagged_fp=1 THEN 1 ELSE 0 END) AS fp_cnt,
+                  ROUND(AVG(ecc), 4) AS avg_ecc,
+                  ROUND(AVG(ABS(angle_deg)), 2) AS avg_abs_angle
+           FROM results GROUP BY model_code ORDER BY total DESC"""
+    ).fetchall()]
+    for m in by_model:
+        m["yield_rate"] = round(m["pass_cnt"] * 100.0 / m["total"], 1) if m["total"] else 0.0
+
+    by_station = [dict(r) for r in conn.execute(
+        """SELECT station_id, COUNT(*) AS total,
+                  SUM(CASE WHEN overall='PASS' THEN 1 ELSE 0 END) AS pass_cnt,
+                  SUM(CASE WHEN overall='NG' THEN 1 ELSE 0 END) AS ng_cnt,
+                  ROUND(AVG(total_ms), 1) AS avg_ms
+           FROM results GROUP BY station_id ORDER BY station_id"""
+    ).fetchall()]
+    for s in by_station:
+        s["yield_rate"] = round(s["pass_cnt"] * 100.0 / s["total"], 1) if s["total"] else 0.0
+
+    stations_live = [dict(r) for r in conn.execute(
+        "SELECT station_id, loaded_model, loaded_version, ip_addr, last_heartbeat FROM stations ORDER BY station_id"
+    ).fetchall()]
+    models_all = [dict(r) for r in conn.execute(
+        """SELECT id, model_code, version, step_count, lit_thresh, fps, is_nondark, status, notes
+           FROM packs WHERE status='published' ORDER BY model_code"""
+    ).fetchall()]
+    conn.close()
+    return {
+        "kpi": {
+            "total": total,
+            "pass": pass_cnt,
+            "ng": ng_cnt,
+            "yield_rate": round(pass_cnt * 100.0 / total, 1) if total else 0.0,
+            "flagged_fp": fp_cnt,
+            "fp_videos": fp_vids,
+            "pending_proposals": pending_props,
+        },
+        "by_model": by_model,
+        "by_station": by_station,
+        "stations_live": stations_live,
+        "published_packs": models_all,
+    }
+
+
+def _tool_query_inspection_results(
+    model_code: str = "",
+    station_id: str = "",
+    overall: str = "",
+    flagged_fp: int = -1,
+    limit: int = 15,
+) -> dict:
+    limit = max(1, min(int(limit or 15), 40))
+    sql = """SELECT id, created_at, station_id, sn, model_code, pack_version, overall,
+                    ng_count, checked_steps, angle_deg, ecc, total_ms, flagged_fp, fp_note,
+                    image_rel, ng_cards_json, defects_json
+             FROM results WHERE 1=1"""
+    params = []
+    if model_code:
+        sql += " AND model_code=?"
+        params.append(model_code.strip())
+    if station_id:
+        sql += " AND station_id=?"
+        params.append(station_id.strip())
+    if overall in ("PASS", "NG"):
+        sql += " AND overall=?"
+        params.append(overall)
+    if flagged_fp in (0, 1):
+        sql += " AND flagged_fp=?"
+        params.append(int(flagged_fp))
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(limit)
+
+    conn = db.get_conn()
+    rows = []
+    for r in conn.execute(sql, params).fetchall():
+        d = dict(r)
+        defs = json.loads(d.pop("defects_json") or "[]")
+        cards = json.loads(d.pop("ng_cards_json") or "[]")
+        img_rel = d.pop("image_rel", "")
+        d["image_url"] = f"/api/files/{img_rel}" if img_rel else ""
+        d["ng_card_urls"] = [f"/api/files/{c['image_rel']}" for c in cards[:3] if c.get("image_rel")]
+        d["top_defects"] = [f"Step {x.get('step')}: {x.get('reason')}" for x in defs[:4]]
+        rows.append(d)
+    conn.close()
+    return {"count": len(rows), "records": rows}
+
+
+def _tool_analyze_defect_patterns(model_code: str = "") -> dict:
+    conn = db.get_conn()
+    if model_code:
+        rows = conn.execute(
+            "SELECT model_code, station_id, sn, overall, flagged_fp, defects_json FROM results WHERE overall='NG' AND model_code=? ORDER BY id DESC LIMIT 200",
+            (model_code.strip(),),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT model_code, station_id, sn, overall, flagged_fp, defects_json FROM results WHERE overall='NG' ORDER BY id DESC LIMIT 200"
+        ).fetchall()
+    conn.close()
+
+    cat_cnt: dict[str, int] = {}
+    step_cnt: dict[str, int] = {}
+    reason_cnt: dict[str, int] = {}
+    for r in rows:
+        defs = json.loads(r["defects_json"] or "[]")
+        for d in defs:
+            reason = str(d.get("reason") or "未知")
+            if "死灯" in reason or "漏步" in reason:
+                cat = "死灯/漏步"
+            elif "串亮" in reason or "漏光" in reason:
+                cat = "串亮/漏光"
+            elif "颜色" in reason or "色" in reason:
+                cat = "颜色/色偏"
+            elif "错序" in reason or "错乱" in reason:
+                cat = "灯序错乱"
+            elif "缺灯" in reason or "不亮" in reason:
+                cat = "缺灯/亮度不足"
+            elif "图形" in reason or "亮区" in reason:
+                cat = "图形/对齐偏差"
+            else:
+                cat = "其他异常"
+            cat_cnt[cat] = cat_cnt.get(cat, 0) + 1
+            reason_cnt[reason] = reason_cnt.get(reason, 0) + 1
+            sk = f"{r['model_code']} · Step {d.get('step', '?')}"
+            step_cnt[sk] = step_cnt.get(sk, 0) + 1
+
+    return {
+        "ng_board_count": len(rows),
+        "by_category": [{"category": k, "count": v} for k, v in sorted(cat_cnt.items(), key=lambda x: -x[1])],
+        "top_hot_steps": [{"step_key": k, "count": v} for k, v in sorted(step_cnt.items(), key=lambda x: -x[1])[:10]],
+        "top_raw_reasons": [{"reason": k, "count": v} for k, v in sorted(reason_cnt.items(), key=lambda x: -x[1])[:8]],
+    }
+
+
+def _tool_get_model_packs_and_params(model_code: str = "") -> dict:
+    conn = db.get_conn()
+    if model_code:
+        rows = conn.execute(
+            "SELECT id, model_code, version, zip_path, step_count, lit_thresh, fps, is_nondark, status, source, notes, created_at FROM packs WHERE model_code=? ORDER BY id DESC LIMIT 8",
+            (model_code.strip(),),
+        ).fetchall()
+        vids = [dict(r) for r in conn.execute(
+            "SELECT id, video_type, filename, notes, uploaded_at FROM videos WHERE model_code=? ORDER BY id DESC LIMIT 10",
+            (model_code.strip(),),
+        ).fetchall()]
+    else:
+        rows = conn.execute(
+            "SELECT id, model_code, version, zip_path, step_count, lit_thresh, fps, is_nondark, status, source, notes, created_at FROM packs WHERE status='published' ORDER BY model_code"
+        ).fetchall()
+        vids = []
+    conn.close()
+    out = []
+    for r in rows:
+        item = dict(r)
+        zp = item.pop("zip_path", "")
+        if zp and os.path.isfile(zp):
+            try:
+                loaded = pm.load_algorithm_pack_zip(zp)
+                p = loaded["params"]
+                item["key_params"] = {k: p.get(k) for k in agent_runner.TUNABLE_PARAM_KEYS}
+                item["key_params"]["is_nondark"] = p.get("is_nondark")
+            except Exception as e:
+                item["key_params_error"] = str(e)
+        out.append(item)
+    return {"packs": out, "videos": vids}
+
+
+def _tool_inspect_ng_record_images(result_id: int = 0, model_code: str = "") -> dict:
+    """Return exact local file paths + web URLs for NG snapshot images so Claude Code can visually inspect them via Read."""
+    conn = db.get_conn()
+    if result_id and int(result_id) > 0:
+        row = conn.execute("SELECT * FROM results WHERE id=?", (int(result_id),)).fetchone()
+    elif model_code:
+        row = conn.execute(
+            "SELECT * FROM results WHERE model_code=? AND overall='NG' ORDER BY id DESC LIMIT 1",
+            (model_code.strip(),),
+        ).fetchone()
+    else:
+        row = conn.execute("SELECT * FROM results WHERE overall='NG' ORDER BY id DESC LIMIT 1").fetchone()
+    conn.close()
+    if not row:
+        return {"error": "未找到匹配的 NG 检测记录"}
+
+    d = dict(row)
+    cards = json.loads(d.get("ng_cards_json") or "[]")
+    defs = json.loads(d.get("defects_json") or "[]")
+    images = []
+    for c in cards[:3]:
+        rel = c.get("image_rel") or ""
+        full = os.path.join(db.STORAGE_DIR, rel)
+        if rel and os.path.isfile(full):
+            images.append({
+                "kind": "ng_step_compare",
+                "step": c.get("step"),
+                "reason": c.get("reason"),
+                "local_path": full,
+                "image_url": f"/api/files/{rel}",
+            })
+    if d.get("image_rel"):
+        full_ov = os.path.join(db.STORAGE_DIR, d["image_rel"])
+        if os.path.isfile(full_ov):
+            images.append({
+                "kind": "overview",
+                "step": None,
+                "reason": "整板结果总览图",
+                "local_path": full_ov,
+                "image_url": f"/api/files/{d['image_rel']}",
+            })
+
+    return {
+        "result_id": d["id"],
+        "sn": d["sn"],
+        "model_code": d["model_code"],
+        "pack_version": d["pack_version"],
+        "station_id": d["station_id"],
+        "overall": d["overall"],
+        "ng_count": d["ng_count"],
+        "angle_deg": d["angle_deg"],
+        "ecc": d["ecc"],
+        "flagged_fp": bool(d["flagged_fp"]),
+        "fp_note": d["fp_note"],
+        "defects": defs[:6],
+        "images": images,
+        "instruction": "你可以调用 Read 工具直接查看上述 local_path 图片（左图为标准模板、右图为实测叠加框），用肉眼判断是真不良还是误判，并在回答中用 gallery 代码块引用 image_url。",
+    }
+
+
+def _tool_run_sql_readonly(sql: str) -> dict:
+    q = (sql or "").strip()
+    low = re.sub(r"\s+", " ", q.lower())
+    if not low.startswith("select "):
+        return {"error": "安全拦截：仅允许只读 SELECT 查询"}
+    forbidden = ("insert ", "update ", "delete ", "drop ", "alter ", "pragma ", "attach ", "replace ", "create ", ";")
+    if any(tok in low.rstrip(";") for tok in forbidden):
+        return {"error": "安全拦截：SQL 包含禁止写入或多语句关键字"}
+    conn = db.get_conn()
+    try:
+        rows = [dict(r) for r in conn.execute(q).fetchmany(40)]
+        return {"row_count": len(rows), "rows": rows}
+    except Exception as e:
+        return {"error": f"SQL 执行错误: {e}"}
+    finally:
+        conn.close()
+
+
+def _summarize_tool_output(short_name: str, res_obj: Any) -> str:
+    if not isinstance(res_obj, dict):
+        return str(res_obj)[:100]
+    if "error" in res_obj:
+        return f"错误: {res_obj['error']}"
+    if short_name == "get_factory_overview":
+        k = res_obj.get("kpi", {})
+        return f"共 {k.get('total', 0)} 块板 · 良率 {k.get('yield_rate', 0)}% · 待审提案 {k.get('pending_proposals', 0)}"
+    if short_name == "query_inspection_results":
+        return f"命中 {res_obj.get('count', 0)} 条检测记录"
+    if short_name == "analyze_defect_patterns":
+        cats = res_obj.get("by_category", [])
+        top = f"Top: {cats[0]['category']}({cats[0]['count']})" if cats else "无 NG 缺陷"
+        return f"分析 {res_obj.get('ng_board_count', 0)} 块 NG 板 · {top}"
+    if short_name == "get_model_packs_and_params":
+        return f"读取 {len(res_obj.get('packs', []))} 个算法包参数"
+    if short_name == "inspect_ng_record_images":
+        return f"{res_obj.get('sn', '')} · {len(res_obj.get('images', []))} 张对比图就绪"
+    if short_name == "get_factory_memory":
+        return f"命中 {len(res_obj.get('memories', []))} 条工艺经验"
+    if short_name == "save_factory_memory":
+        return f"已存入经验 #{res_obj.get('id', '')}"
+    if short_name == "stage_tuning_proposal":
+        p = res_obj.get("proposal") or {}
+        m = p.get("matrix") or []
+        ok_cnt = sum(1 for x in m if x.get("passed"))
+        return f"提案 #{p.get('id', '')} · 守护矩阵 {ok_cnt}/{len(m)} 通过"
+    if short_name == "run_sql_readonly":
+        return f"返回 {res_obj.get('row_count', 0)} 行"
+    return "已完成"
+
+
+def _extract_suggested_actions(text: str, latest_proposal: dict | None = None, overview: dict | None = None) -> list[dict]:
+    actions = []
+    if latest_proposal:
+        actions.append({
+            "label": f"审阅提案 #{latest_proposal['id']} ({latest_proposal['model_code']})",
+            "kind": "open_proposal",
+            "proposal_id": latest_proposal["id"],
+        })
+    if any(k in text for k in ("NG", "不良", "死灯", "误判", "异常", "缺灯")):
+        actions.append({"label": "查看 NG 检测记录", "kind": "results_ng"})
+    return actions[:3]
+
+
+# ---------------------------------------------------------------------------
+# Session CRUD helpers (SQLite)
+# ---------------------------------------------------------------------------
+
+def list_sessions(limit: int = 30) -> list[dict]:
+    conn = db.get_conn()
+    rows = conn.execute(
+        """SELECT s.id, s.title, s.kernel, s.sdk_session_id, s.created_at, s.updated_at,
+                  (SELECT COUNT(*) FROM agent_messages m WHERE m.session_id = s.id) AS msg_count
+           FROM agent_sessions s ORDER BY s.updated_at DESC LIMIT ?""",
+        (limit,),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def create_session(title: str = "新分析对话", kernel: str = "claude_code") -> dict:
+    sid = uuid.uuid4().hex[:12]
+    now = db.now_str()
+    conn = db.get_conn()
+    conn.execute(
+        "INSERT INTO agent_sessions (id, title, kernel, sdk_session_id, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+        (sid, title, kernel, "", now, now),
+    )
+    conn.commit()
+    conn.close()
+    return {"id": sid, "title": title, "kernel": kernel, "sdk_session_id": "", "created_at": now, "updated_at": now, "msg_count": 0}
+
+
+def get_session_detail(session_id: str) -> dict | None:
+    conn = db.get_conn()
+    s = conn.execute("SELECT * FROM agent_sessions WHERE id=?", (session_id,)).fetchone()
+    if not s:
+        conn.close()
+        return None
+    msgs = []
+    for r in conn.execute(
+        "SELECT id, role, content, thinking, tools_json, actions_json, meta_json, created_at FROM agent_messages WHERE session_id=? ORDER BY id ASC",
+        (session_id,),
+    ).fetchall():
+        d = dict(r)
+        d["tools"] = json.loads(d.pop("tools_json") or "[]")
+        d["actions"] = json.loads(d.pop("actions_json") or "[]")
+        d["meta"] = json.loads(d.pop("meta_json") or "{}")
+        msgs.append(d)
+    conn.close()
+    out = dict(s)
+    out["messages"] = msgs
+    return out
+
+
+def delete_session(session_id: str):
+    conn = db.get_conn()
+    conn.execute("DELETE FROM agent_messages WHERE session_id=?", (session_id,))
+    conn.execute("DELETE FROM agent_sessions WHERE id=?", (session_id,))
+    conn.commit()
+    conn.close()
+
+
+def _save_message(session_id: str, role: str, content: str, thinking: str = "", tools: list | None = None, actions: list | None = None, meta: dict | None = None, new_title: str = "", sdk_session_id: str = "", kernel: str = ""):
+    now = db.now_str()
+    conn = db.get_conn()
+    conn.execute(
+        """INSERT INTO agent_messages (session_id, role, content, thinking, tools_json, actions_json, meta_json, created_at)
+           VALUES (?,?,?,?,?,?,?,?)""",
+        (
+            session_id, role, content, thinking,
+            json.dumps(tools or [], ensure_ascii=False),
+            json.dumps(actions or [], ensure_ascii=False),
+            json.dumps(meta or {}, ensure_ascii=False),
+            now,
+        ),
+    )
+    updates = ["updated_at=?"]
+    vals: list[Any] = [now]
+    if new_title:
+        updates.append("title=?")
+        vals.append(new_title[:32])
+    if sdk_session_id:
+        updates.append("sdk_session_id=?")
+        vals.append(sdk_session_id)
+    if kernel:
+        updates.append("kernel=?")
+        vals.append(kernel)
+    vals.append(session_id)
+    conn.execute(f"UPDATE agent_sessions SET {', '.join(updates)} WHERE id=?", vals)
+    conn.commit()
+    conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Streaming Agent Execution (Claude Code Default + Local Fallback)
+# ---------------------------------------------------------------------------
+
+async def _run_claude_code_stream(
+    session_id: str,
+    sdk_session_id: str,
+    prompt: str,
+    context: dict,
+    send_event,
+    cancel_event: asyncio.Event,
+) -> dict:
+    caps = agent_runner.get_runtime_capabilities()
+    if not HAS_CLAUDE_SDK or not caps.get("claude_installed"):
+        raise RuntimeError("本机未检测到 Claude Code CLI 或 claude-agent-sdk")
+
+    tool_traces: list[dict] = []
+    full_text_parts: list[str] = []
+    full_thinking_parts: list[str] = []
+    staged_proposal_holder: dict[str, Any] = {"proposal": None}
+    t_start = time.time()
+
+    async def wrap_tool(short_name: str, fn, args: dict):
+        tid = f"tc_{uuid.uuid4().hex[:8]}"
+        t0 = time.time()
+        entry = {
+            "id": tid,
+            "name": f"mcp__vision_hub__{short_name}",
+            "short_name": short_name,
+            "label": TOOL_LABELS.get(short_name, short_name),
+            "input": args or {},
+            "status": "running",
+            "duration_ms": 0,
+            "summary": "",
+            "output": "",
+        }
+        tool_traces.append(entry)
+        await send_event({"type": "tool_start", "tool": entry})
+        try:
+            res = await asyncio.to_thread(fn)
+        except Exception as e:
+            res = {"error": str(e)}
+        dur = round((time.time() - t0) * 1000, 1)
+        out_str = json.dumps(res, ensure_ascii=False, indent=2)
+        entry["status"] = "error" if (isinstance(res, dict) and "error" in res) else "done"
+        entry["duration_ms"] = dur
+        entry["summary"] = _summarize_tool_output(short_name, res)
+        entry["output"] = out_str[:3500]
+        await send_event({"type": "tool_result", "tool": entry})
+        if short_name == "stage_tuning_proposal" and isinstance(res, dict) and res.get("proposal"):
+            staged_proposal_holder["proposal"] = res["proposal"]
+            await send_event({"type": "proposal", "proposal": res["proposal"]})
+        if full_text_parts and not full_text_parts[-1].endswith("\n"):
+            full_text_parts.append("\n\n")
+            await send_event({"type": "text_delta", "text": "\n\n"})
+        return {"content": [{"type": "text", "text": out_str}]}
+
+    @claude_tool("get_factory_overview", "获取全厂实时质检KPI、各料号良率、双工位统计与现行算法包列表", {})
+    async def mcp_overview(args):
+        return await wrap_tool("get_factory_overview", _tool_get_factory_overview, args)
+
+    @claude_tool(
+        "query_inspection_results",
+        "按条件查询质检明细记录（含抓拍图 URL、SN、摆正角、ECC 与缺陷摘要）",
+        {"model_code": str, "station_id": str, "overall": str, "flagged_fp": int, "limit": int},
+    )
+    async def mcp_results(args):
+        return await wrap_tool(
+            "query_inspection_results",
+            lambda: _tool_query_inspection_results(
+                args.get("model_code", ""),
+                args.get("station_id", ""),
+                args.get("overall", ""),
+                int(args.get("flagged_fp", -1)) if args.get("flagged_fp") is not None else -1,
+                int(args.get("limit", 15) or 15),
+            ),
+            args,
+        )
+
+    @claude_tool(
+        "analyze_defect_patterns",
+        "统计高频不良类型、Top 缺陷步骤热点和原始缺陷原因（可指定料号或留空查全厂）",
+        {"model_code": str},
+    )
+    async def mcp_defects(args):
+        return await wrap_tool(
+            "analyze_defect_patterns",
+            lambda: _tool_analyze_defect_patterns(args.get("model_code", "")),
+            args,
+        )
+
+    @claude_tool(
+        "get_model_packs_and_params",
+        "读取料号算法包版本、核心视觉阈值参数及已挂载的样板/产线反推视频列表",
+        {"model_code": str},
+    )
+    async def mcp_packs(args):
+        return await wrap_tool(
+            "get_model_packs_and_params",
+            lambda: _tool_get_model_packs_and_params(args.get("model_code", "")),
+            args,
+        )
+
+    @claude_tool(
+        "inspect_ng_record_images",
+        "获取指定 NG 记录（或料号最新 NG）的对比抓拍图本地路径与 web URL，便于你使用 Read 工具看图辨真假缺陷",
+        {"result_id": int, "model_code": str},
+    )
+    async def mcp_inspect_img(args):
+        return await wrap_tool(
+            "inspect_ng_record_images",
+            lambda: _tool_inspect_ng_record_images(
+                int(args.get("result_id", 0) or 0),
+                args.get("model_code", ""),
+            ),
+            args,
+        )
+
+    @claude_tool(
+        "get_factory_memory",
+        "查询工厂工艺经验库（包含历史已验证调优规则与全局产线经验）",
+        {"model_code": str},
+    )
+    async def mcp_get_mem(args):
+        return await wrap_tool(
+            "get_factory_memory",
+            lambda: {"memories": agent_runner.list_factory_memory(args.get("model_code", ""))},
+            args,
+        )
+
+    @claude_tool(
+        "save_factory_memory",
+        "将重要工艺规律或排查结论沉淀进工厂工艺经验库（scope 传料号名或 global）",
+        {"scope": str, "title": str, "content": str},
+    )
+    async def mcp_save_mem(args):
+        return await wrap_tool(
+            "save_factory_memory",
+            lambda: agent_runner.add_factory_memory(
+                args.get("scope", "global"),
+                args.get("title", "产线经验"),
+                args.get("content", ""),
+                category="agent_insight",
+            ),
+            args,
+        )
+
+    @claude_tool(
+        "stage_tuning_proposal",
+        "为指定料号生成候选算法插件并自动执行三维防漏检守护回归（误判消除 + 倾斜/暗光稳健 + 死灯/串亮防漏检红线），推入右侧面板等待人工审核发布。overrides_json 为 JSON 字符串，可选字段: lit_thresh, edge_dilate_px, miss_px_thresh, miss_ratio_thresh, extra_px_thresh, hue_diff_thresh, disable_color_check。",
+        {"model_code": str, "title": str, "diagnosis": str, "overrides_json": str, "fp_video_id": int},
+    )
+    async def mcp_stage_proposal(args):
+        def _do_stage():
+            mc = (args.get("model_code") or context.get("model_code") or "").strip().upper()
+            if not mc:
+                return {"error": "请指定 model_code"}
+            conn = db.get_conn()
+            pack = conn.execute(
+                "SELECT id FROM packs WHERE model_code=? ORDER BY (status='published') DESC, id DESC LIMIT 1",
+                (mc,),
+            ).fetchone()
+            conn.close()
+            if not pack:
+                return {"error": f"找不到料号 {mc} 的算法包"}
+            try:
+                overrides = json.loads(args.get("overrides_json") or "{}")
+            except Exception as e:
+                return {"error": f"overrides_json 不是合法 JSON: {e}"}
+            title = (args.get("title") or f"{mc} AI 调优候选方案").strip()
+            diag = (args.get("diagnosis") or title).strip()
+            fp_vid = int(args.get("fp_video_id") or context.get("fp_video_id") or 0) or None
+            res_id = int(context.get("result_id") or 0) or None
+            plugin_code = agent_runner.build_plugin_from_overrides(mc, overrides, notes=diag)
+            prop = agent_runner.save_proposal(
+                model_code=mc,
+                base_pack_id=pack["id"],
+                plugin_code=plugin_code,
+                title=title,
+                diagnosis=diag,
+                trigger_source="agent",
+                fp_video_id=fp_vid,
+                result_id=res_id,
+                session_id=session_id,
+            )
+            return {
+                "ok": True,
+                "proposal": prop,
+                "guard_passed": prop["guard_passed"],
+                "matrix_summary": [
+                    f"{c['group']}/{c['label']}: {c['actual']} ({'通过' if c['passed'] else '未通过'})"
+                    for c in prop["matrix"]
+                ],
+            }
+        return await wrap_tool("stage_tuning_proposal", _do_stage, args)
+
+    @claude_tool(
+        "run_sql_readonly",
+        "在只读模式下对 vision_hub.db 执行 SELECT SQL 查询",
+        {"sql": str},
+    )
+    async def mcp_sql(args):
+        return await wrap_tool(
+            "run_sql_readonly",
+            lambda: _tool_run_sql_readonly(args.get("sql", "")),
+            args,
+        )
+
+    sdk_server = create_sdk_mcp_server(
+        name="vision_hub",
+        version="2.0.0",
+        tools=[
+            mcp_overview, mcp_results, mcp_defects, mcp_packs,
+            mcp_inspect_img, mcp_get_mem, mcp_save_mem, mcp_stage_proposal, mcp_sql,
+        ],
+    )
+
+    model_name = (agent_runner.AGENT_CONFIG.get("claude_model") or "").strip() or None
+    api_key = (agent_runner.AGENT_CONFIG.get("claude_api_key") or "").strip()
+    env_override = {}
+    if api_key:
+        env_override["ANTHROPIC_API_KEY"] = api_key
+
+    opts_kwargs = dict(
+        system_prompt=AGENT_SYSTEM_PROMPT,
+        mcp_servers={"vision_hub": sdk_server},
+        tools=["Read"],
+        allowed_tools=[
+            "Read",
+            "mcp__vision_hub__get_factory_overview",
+            "mcp__vision_hub__query_inspection_results",
+            "mcp__vision_hub__analyze_defect_patterns",
+            "mcp__vision_hub__get_model_packs_and_params",
+            "mcp__vision_hub__inspect_ng_record_images",
+            "mcp__vision_hub__get_factory_memory",
+            "mcp__vision_hub__save_factory_memory",
+            "mcp__vision_hub__stage_tuning_proposal",
+            "mcp__vision_hub__run_sql_readonly",
+        ],
+        model=model_name,
+        cli_path=caps["claude_path"] or None,
+        permission_mode="bypassPermissions",
+        max_turns=8,
+        include_partial_messages=True,
+        env=env_override,
+    )
+    if sdk_session_id:
+        opts_kwargs["resume"] = sdk_session_id
+
+    options = ClaudeAgentOptions(**opts_kwargs)
+
+    # Inject structured business context cleanly if user jumped from a specific NG/Model/FP video
+    ctx_notes = []
+    if context.get("model_code"):
+        ctx_notes.append(f"当前聚焦料号: {context['model_code']}")
+    if context.get("result_id"):
+        ctx_notes.append(f"关联检测记录 result_id={context['result_id']}（可调用 inspect_ng_record_images 并 Read 看图）")
+    if context.get("fp_video_id"):
+        ctx_notes.append(f"已挂载产线反推误判视频 fp_video_id={context['fp_video_id']}")
+    final_prompt = f"[业务上下文: {'；'.join(ctx_notes)}]\n\n{prompt}" if ctx_notes else prompt
+
+    got_stream_text = False
+    got_stream_thinking = False
+    new_sdk_sid = sdk_session_id
+    cost_usd = None
+
+    saved_guard = os.environ.pop("CLAUDECODE", None)
+    try:
+        async with ClaudeSDKClient(options=options) as client:
+            await client.query(final_prompt)
+            async for msg in client.receive_response():
+                if cancel_event.is_set():
+                    try:
+                        await client.interrupt()
+                    except Exception:
+                        pass
+                    break
+
+                if getattr(msg, "session_id", None):
+                    new_sdk_sid = msg.session_id
+                elif getattr(msg, "data", None) and isinstance(msg.data, dict) and msg.data.get("session_id"):
+                    new_sdk_sid = msg.data["session_id"]
+
+                if isinstance(msg, StreamEvent):
+                    ev = msg.event or {}
+                    if ev.get("type") == "content_block_delta":
+                        delta = ev.get("delta") or {}
+                        dtype = delta.get("type")
+                        if dtype == "text_delta" and delta.get("text"):
+                            got_stream_text = True
+                            chunk = delta["text"]
+                            full_text_parts.append(chunk)
+                            await send_event({"type": "text_delta", "text": chunk})
+                        elif dtype == "thinking_delta" and delta.get("thinking"):
+                            got_stream_thinking = True
+                            chunk = delta["thinking"]
+                            full_thinking_parts.append(chunk)
+                            await send_event({"type": "thinking_delta", "text": chunk})
+                elif isinstance(msg, AssistantMessage):
+                    if msg.error:
+                        raise RuntimeError(f"Claude Code 返回错误: {msg.error}")
+                    for b in msg.content:
+                        if isinstance(b, ToolUseBlock) and b.name == "Read":
+                            fp = str((b.input or {}).get("file_path", ""))
+                            if fp:
+                                entry = {
+                                    "id": b.id or f"rd_{uuid.uuid4().hex[:6]}",
+                                    "name": "Read",
+                                    "short_name": "Read",
+                                    "label": "视觉看图检查板面抓拍",
+                                    "input": {"file": os.path.basename(fp)},
+                                    "status": "done",
+                                    "duration_ms": 0,
+                                    "summary": os.path.basename(fp),
+                                    "output": fp,
+                                }
+                                tool_traces.append(entry)
+                                await send_event({"type": "tool_result", "tool": entry})
+                                if full_text_parts and not full_text_parts[-1].endswith("\n"):
+                                    full_text_parts.append("\n\n")
+                                    await send_event({"type": "text_delta", "text": "\n\n"})
+                        elif isinstance(b, ThinkingBlock) and getattr(b, "thinking", "") and not got_stream_thinking:
+                            full_thinking_parts.append(b.thinking)
+                            await send_event({"type": "thinking_delta", "text": b.thinking})
+                        elif isinstance(b, TextBlock) and b.text and not got_stream_text:
+                            full_text_parts.append(b.text)
+                            await send_event({"type": "text_delta", "text": b.text})
+                elif isinstance(msg, ResultMessage):
+                    cost_usd = getattr(msg, "total_cost_usd", None)
+                    if msg.session_id:
+                        new_sdk_sid = msg.session_id
+                    if msg.is_error:
+                        err_txt = "; ".join(msg.errors or []) or (msg.result or "Claude Code 执行失败")
+                        raise RuntimeError(err_txt)
+                    if msg.result and not full_text_parts:
+                        full_text_parts.append(msg.result)
+                        await send_event({"type": "text_delta", "text": msg.result})
+    finally:
+        if saved_guard is not None:
+            os.environ["CLAUDECODE"] = saved_guard
+
+    text = "".join(full_text_parts).strip()
+    thinking = "".join(full_thinking_parts).strip()
+    return {
+        "text": text,
+        "thinking": thinking,
+        "tools": tool_traces,
+        "proposal": staged_proposal_holder["proposal"],
+        "sdk_session_id": new_sdk_sid,
+        "duration_ms": round((time.time() - t_start) * 1000, 1),
+        "cost_usd": cost_usd,
+        "kernel_label": f"Claude Code ({model_name or '默认'})",
+    }
+
+
+async def _run_local_tool_agent_stream(
+    session_id: str,
+    prompt: str,
+    context: dict,
+    send_event,
+    cancel_event: asyncio.Event,
+    fallback_note: str = "",
+) -> dict:
+    """Fast local tool-calling fallback supporting BOTH analytics AND 3-way guard tuning proposals."""
+    t_start = time.time()
+    tool_traces: list[dict] = []
+    staged_proposal = None
+
+    async def exec_local(short_name: str, fn, args: dict):
+        tid = f"tc_{uuid.uuid4().hex[:8]}"
+        t0 = time.time()
+        entry = {
+            "id": tid,
+            "name": f"mcp__vision_hub__{short_name}",
+            "short_name": short_name,
+            "label": TOOL_LABELS.get(short_name, short_name),
+            "input": args,
+            "status": "running",
+            "duration_ms": 0,
+            "summary": "",
+            "output": "",
+        }
+        tool_traces.append(entry)
+        await send_event({"type": "tool_start", "tool": entry})
+        res = await asyncio.to_thread(fn)
+        entry["status"] = "error" if (isinstance(res, dict) and "error" in res) else "done"
+        entry["duration_ms"] = round((time.time() - t0) * 1000, 1)
+        entry["summary"] = _summarize_tool_output(short_name, res)
+        entry["output"] = json.dumps(res, ensure_ascii=False, indent=2)[:3500]
+        await send_event({"type": "tool_result", "tool": entry})
+        return res
+
+    is_tune = any(k in prompt for k in ("调优", "调参", "放宽", "阈值", "色偏", "抗反光", "容差", "修复", "误报")) or bool(context.get("fp_video_id"))
+    thinking_txt = f"正在围绕「{prompt[:44]}」调用中枢工具链执行{'三维防漏检调优回归' if is_tune else '全厂质检数据分析'}。"
+    await send_event({"type": "thinking_delta", "text": thinking_txt})
+
+    ov = await exec_local("get_factory_overview", _tool_get_factory_overview, {})
+    lines = []
+    if fallback_note:
+        lines.append(f"> {fallback_note}\n")
+
+    if is_tune:
+        # Resolve target model
+        mc = (context.get("model_code") or "").strip().upper()
+        if not mc:
+            for p in ov.get("published_packs", []):
+                if p["model_code"] in prompt:
+                    mc = p["model_code"]
+                    break
+        if not mc and ov.get("by_model"):
+            mc = min(ov["by_model"], key=lambda x: x["yield_rate"])["model_code"]
+        if mc:
+            await exec_local("get_factory_memory", lambda: {"memories": agent_runner.list_factory_memory(mc)}, {"model_code": mc})
+            packs_info = await exec_local("get_model_packs_and_params", lambda: _tool_get_model_packs_and_params(mc), {"model_code": mc})
+            cur_p = (packs_info["packs"][0].get("key_params") or {}) if packs_info.get("packs") else {}
+            base_pack_id = packs_info["packs"][0]["id"] if packs_info.get("packs") else None
+            if base_pack_id:
+                overrides = {}
+                if any(k in prompt for k in ("单色", "白光", "色偏", "颜色")):
+                    overrides["disable_color_check"] = True
+                    overrides["hue_diff_thresh"] = 45
+                if any(k in prompt for k in ("反光", "贴膜", "串亮", "漏光")):
+                    overrides["extra_px_thresh"] = max(int(cur_p.get("extra_px_thresh") or 30) + 15, 46)
+                    overrides["lit_thresh"] = min(int(cur_p.get("lit_thresh") or 42) + 6, 98)
+                if any(k in prompt for k in ("边缘", "容差", "偏移", "歪")) or not overrides:
+                    overrides["edge_dilate_px"] = min(int(cur_p.get("edge_dilate_px") or 7) + 2, 12)
+                    overrides["miss_px_thresh"] = max(int(cur_p.get("miss_px_thresh") or 22) + 12, 34)
+                plugin_code = agent_runner.build_plugin_from_overrides(mc, overrides, notes=prompt[:60])
+                stage_res = await exec_local(
+                    "stage_tuning_proposal",
+                    lambda: {
+                        "ok": True,
+                        "proposal": agent_runner.save_proposal(
+                            model_code=mc,
+                            base_pack_id=base_pack_id,
+                            plugin_code=plugin_code,
+                            title=f"{mc} 参数调优提案",
+                            diagnosis=prompt,
+                            trigger_source="agent",
+                            fp_video_id=context.get("fp_video_id"),
+                            result_id=context.get("result_id"),
+                            session_id=session_id,
+                        ),
+                    },
+                    {"model_code": mc, "overrides": overrides},
+                )
+                if stage_res.get("proposal"):
+                    staged_proposal = stage_res["proposal"]
+                    await send_event({"type": "proposal", "proposal": staged_proposal})
+                    lines.append(f"### {mc} 候选调优提案 #{staged_proposal['id']} 已就绪\n")
+                    lines.append("| 守护维度 | 测试场景 | 修改前 | 候选实测 | 结论 |")
+                    lines.append("| :--- | :--- | :--- | :--- | :--- |")
+                    for c in staged_proposal["matrix"]:
+                        lines.append(f"| {c['group']} | {c['label']} | {c['before']} | **{c['actual']}** | {'通过' if c['passed'] else '未通过'} |")
+                    lines.append("\n已在右侧打开验证与审批面板，你可以直接点击任意测试行看对比图、手工微调参数一键复测，确认无误后点击「确认发布并下发工位」。")
+
+    if not staged_proposal:
+        df = await exec_local("analyze_defect_patterns", _tool_analyze_defect_patterns, {})
+        k = ov["kpi"]
+        lines.append("### 全厂质检态势总览\n")
+        lines.append(f"累计检测 **{k['total']} 块**（PASS **{k['pass']}** / NG **{k['ng']}**），直通良率 **{k['yield_rate']}%**；待审 AI 提案 **{k['pending_proposals']} 项**。\n")
+        if ov["by_model"]:
+            lines.append("| 料号 | 总测 | PASS | NG | 良率 | 平均 ECC |")
+            lines.append("| :--- | ---: | ---: | ---: | ---: | ---: |")
+            citems = []
+            for m in ov["by_model"]:
+                lines.append(f"| **{m['model_code']}** | {m['total']} | {m['pass_cnt']} | {m['ng_cnt']} | **{m['yield_rate']}%** | {m['avg_ecc'] or '-'} |")
+                citems.append({"label": m["model_code"], "value": m["yield_rate"], "color": "green" if m["yield_rate"] >= 85 else ("amber" if m["yield_rate"] >= 60 else "red")})
+            lines.append("\n```chart\n" + json.dumps({"title": "各料号直通良率 (%)", "unit": "%", "items": citems}, ensure_ascii=False) + "\n```\n")
+        if df["by_category"]:
+            lines.append("### 高频不良分布\n")
+            for c in df["by_category"][:5]:
+                lines.append(f"- **{c['category']}**：{c['count']} 次")
+
+    full_text = "\n".join(lines)
+    for i in range(0, len(full_text), 30):
+        if cancel_event.is_set():
+            break
+        await send_event({"type": "text_delta", "text": full_text[i:i + 30]})
+        await asyncio.sleep(0.01)
+
+    return {
+        "text": full_text,
+        "thinking": thinking_txt,
+        "tools": tool_traces,
+        "proposal": staged_proposal,
+        "sdk_session_id": "",
+        "duration_ms": round((time.time() - t_start) * 1000, 1),
+        "cost_usd": None,
+        "kernel_label": "本地分析引擎",
+    }
+
+
+async def stream_agent_turn(
+    session_id: str,
+    prompt: str,
+    kernel: str,
+    send_event,
+    cancel_event: asyncio.Event,
+    context: dict | None = None,
+):
+    ctx = context or {}
+    sess = get_session_detail(session_id)
+    if not sess:
+        sess = create_session(title=prompt[:24] or "新分析对话", kernel=kernel or "claude_code")
+        session_id = sess["id"]
+
+    is_first_turn = len(sess.get("messages", [])) == 0
+    new_title = prompt.strip().replace("\n", " ")[:28] if is_first_turn else ""
+    _save_message(session_id, "user", prompt, new_title=new_title, kernel=kernel)
+
+    await send_event({
+        "type": "session_init",
+        "session_id": session_id,
+        "title": new_title or sess["title"],
+        "kernel": kernel,
+        "tools_available": list(TOOL_LABELS.keys()),
+    })
+
+    result = None
+    if kernel == "claude_code":
+        try:
+            result = await _run_claude_code_stream(
+                session_id=session_id,
+                sdk_session_id=sess.get("sdk_session_id", ""),
+                prompt=prompt,
+                context=ctx,
+                send_event=send_event,
+                cancel_event=cancel_event,
+            )
+        except Exception as e:
+            if not cancel_event.is_set():
+                result = await _run_local_tool_agent_stream(
+                    session_id=session_id,
+                    prompt=prompt,
+                    context=ctx,
+                    send_event=send_event,
+                    cancel_event=cancel_event,
+                    fallback_note=f"Claude Code 内核暂时不可用（{e}），已自动回退至本地工具链。",
+                )
+    else:
+        result = await _run_local_tool_agent_stream(
+            session_id=session_id,
+            prompt=prompt,
+            context=ctx,
+            send_event=send_event,
+            cancel_event=cancel_event,
+        )
+
+    if not result:
+        await send_event({"type": "done", "session_id": session_id, "aborted": True})
+        return
+
+    prop = result.get("proposal")
+    actions = _extract_suggested_actions(result["text"], latest_proposal=prop)
+    if actions:
+        await send_event({"type": "actions", "actions": actions})
+
+    meta = {
+        "kernel": kernel,
+        "kernel_label": result["kernel_label"],
+        "duration_ms": result["duration_ms"],
+        "cost_usd": result.get("cost_usd"),
+        "proposal_id": prop["id"] if prop else None,
+        "aborted": cancel_event.is_set(),
+    }
+    _save_message(
+        session_id=session_id,
+        role="assistant",
+        content=result["text"],
+        thinking=result["thinking"],
+        tools=result["tools"],
+        actions=actions,
+        meta=meta,
+        sdk_session_id=result.get("sdk_session_id", ""),
+        kernel=kernel,
+    )
+    await send_event({
+        "type": "done",
+        "session_id": session_id,
+        "meta": meta,
+        "proposal": prop,
+        "aborted": cancel_event.is_set(),
+    })

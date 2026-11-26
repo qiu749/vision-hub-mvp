@@ -1,0 +1,990 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Vision Edge · 产线视觉检测端</title>
+<style>
+  :root {
+    --bg: #090d16;
+    --sidebar: #0d121f;
+    --surface: #121826;
+    --input: #0b101b;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --text: #f1f5f9;
+    --text-2: #94a3b8;
+    --muted: #64748b;
+    --primary: #2563eb;
+    --primary-hover: #1d4ed8;
+    --green: #10b981;
+    --red: #ef4444;
+    --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  @keyframes breathe {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.45); }
+    50% { box-shadow: 0 0 0 5px rgba(16, 185, 129, 0); }
+  }
+  @keyframes viewIn {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes toastIn {
+    from { opacity: 0; transform: translateY(-8px) scale(0.97); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  @keyframes verdictPop {
+    0% { transform: scale(0.988); }
+    60% { transform: scale(1.008); }
+    100% { transform: scale(1); }
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "SF Pro Text", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* UNIFIED HEADER WITH 3 CLEAR TOP-LEVEL TABS */
+  header {
+    height: 54px;
+    padding: 0 20px;
+    background: var(--sidebar);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-shrink: 0;
+    position: sticky;
+    top: 0;
+    z-index: 30;
+  }
+  .h-left { display: flex; align-items: center; gap: 18px; white-space: nowrap; }
+  .brand { display: flex; align-items: center; gap: 9px; }
+  .brand-mark {
+    width: 28px; height: 28px; border-radius: 7px; background: var(--primary);
+    display: grid; place-items: center; font-weight: 700; font-size: 12px; color: #fff; flex-shrink: 0;
+  }
+  .brand h1 { font-size: 14px; font-weight: 650; letter-spacing: .2px; }
+
+  .top-tabs { display: flex; gap: 4px; }
+  .top-tab {
+    background: transparent; border: none; color: var(--text-2); padding: 7px 12px;
+    border-radius: 7px; font-size: 13px; font-weight: 500; cursor: pointer;
+    transition: background .14s, color .14s, transform .12s var(--ease-spring);
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .top-tab:hover { background: rgba(255,255,255,.05); color: var(--text); }
+  .top-tab:active { transform: scale(0.97); }
+  .top-tab.active { background: rgba(255,255,255,.09); color: #fff; font-weight: 600; }
+  .top-tab .cnt { font-size: 11px; color: var(--muted); }
+
+  .h-right { display: flex; align-items: center; gap: 12px; font-size: 12px; color: var(--text-2); white-space: nowrap; }
+  .status-item { display: inline-flex; align-items: center; gap: 6px; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+  .dot-on { background: var(--green); animation: breathe 2.4s ease-in-out infinite; }
+  .dot-off { background: var(--red); }
+
+  /* MAIN VIEWS */
+  main { flex: 1; padding: 16px 20px 28px; max-width: 1600px; width: 100%; margin: 0 auto; }
+  .tab-view { display: none; }
+  .tab-view.active { display: block; animation: viewIn .2s var(--ease-spring); }
+
+  .sub-bar {
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;
+    gap: 10px; margin-bottom: 12px;
+  }
+  .seg {
+    display: inline-flex; background: var(--input); padding: 2px; border-radius: 7px;
+    border: 1px solid var(--border-strong);
+  }
+  .seg button {
+    background: transparent; border: none; color: var(--text-2); padding: 5px 11px;
+    border-radius: 5px; font-size: 12px; cursor: pointer; font-weight: 500; white-space: nowrap;
+    transition: background .14s, color .14s;
+  }
+  .seg button.active { background: rgba(255,255,255,.1); color: #fff; font-weight: 600; }
+
+  /* TAB 1: PURE OPERATOR DETECTION STAGE */
+  .stations-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px;
+  }
+  .stations-grid.single { grid-template-columns: minmax(0, 1fr); max-width: 1040px; margin: 0 auto; }
+  @media (max-width: 780px) { .stations-grid { grid-template-columns: minmax(0, 1fr); } }
+
+  .st-pane {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px; display: flex; flex-direction: column; gap: 11px; min-width: 0;
+  }
+  .st-pane.hidden { display: none; }
+  .st-head {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding-bottom: 9px; border-bottom: 1px solid var(--border);
+  }
+  .st-name { font-size: 14px; font-weight: 650; }
+  .st-pill {
+    font-size: 11.5px; color: var(--text-2); padding: 2px 8px; border-radius: 5px;
+    background: var(--input); border: 1px solid var(--border);
+  }
+
+  .verdict-banner {
+    border-radius: 8px; padding: 11px 14px; background: var(--input); border: 1px solid var(--border-strong);
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 14px;
+    transition: border-color .18s, background .18s;
+  }
+  .vb-live { border-color: rgba(37, 99, 235, 0.55); }
+  .vb-pass { border-color: rgba(16, 185, 129, 0.55); background: rgba(16, 185, 129, 0.08); animation: verdictPop .26s var(--ease-spring); }
+  .vb-ng { border-color: rgba(239, 68, 68, 0.55); background: rgba(239, 68, 68, 0.08); animation: verdictPop .26s var(--ease-spring); }
+  .vb-big { font-size: 26px; font-weight: 750; letter-spacing: .4px; line-height: 1.05; }
+  .vb-sub { font-size: 11.5px; color: var(--text-2); margin-top: 3px; }
+  .vb-metrics { display: flex; gap: 18px; text-align: right; flex-shrink: 0; white-space: nowrap; }
+  .vb-m .ml { font-size: 11px; color: var(--muted); }
+  .vb-m .mv { font-size: 14px; font-weight: 650; margin-top: 1px; }
+
+  .vp-head { display: flex; justify-content: space-between; align-items: center; font-size: 11.5px; color: var(--muted); }
+  .vp-legend { display: flex; gap: 10px; }
+  .lg-dot { display: inline-block; width: 7px; height: 7px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
+  .vp-canvas {
+    height: 290px; background: #04070d; border-radius: 8px; border: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: center; overflow: hidden;
+  }
+  .stations-grid.single .vp-canvas { height: 420px; }
+  .vp-canvas img, .vp-canvas video { max-width: 100%; max-height: 100%; object-fit: contain; }
+  .vp-empty { color: var(--muted); font-size: 12.5px; }
+  .prog-track { width: 100%; height: 4px; background: rgba(255,255,255,.07); border-radius: 99px; overflow: hidden; }
+  .prog-bar { height: 100%; width: 0%; background: var(--primary); transition: width .12s; }
+
+  /* CLEAN OPERATOR CONTROL BAR */
+  .op-bar {
+    background: var(--input); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px; display: flex; flex-direction: column; gap: 9px;
+  }
+  .op-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .op-row select, .op-row input[type="text"], .op-row input:not([type]) { flex: 1; min-width: 110px; }
+
+  .fp-bar {
+    display: none; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 8px 10px; border-radius: 7px; background: rgba(239,68,68,.06); border: 1px solid rgba(239,68,68,.24);
+  }
+  .fp-bar input { flex: 1; min-width: 120px; }
+  .ng-strip { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px; }
+  .ng-card { background: var(--input); border: 1px solid rgba(239,68,68,.35); border-radius: 6px; padding: 6px; cursor: pointer; }
+  .ng-card:hover { border-color: var(--red); }
+  .ng-card .nt { font-size: 11px; color: #fca5a5; margin-bottom: 4px; }
+  .ng-card img { width: 100%; border-radius: 4px; background: #000; }
+
+  details.log-fold { background: var(--input); border: 1px solid var(--border); border-radius: 7px; padding: 7px 10px; }
+  details.log-fold summary { font-size: 11.5px; color: var(--text-2); cursor: pointer; user-select: none; }
+  .log-box {
+    margin-top: 7px; height: 120px; overflow-y: auto; background: var(--bg);
+    border: 1px solid var(--border); border-radius: 5px; padding: 6px 8px;
+    font-family: monospace; font-size: 11px; line-height: 1.55;
+  }
+  .ev-ok { color: #34d399; } .ev-ng { color: #f87171; font-weight: 600; } .ev-sys { color: #93c5fd; }
+
+  /* TAB 2: CAMERA & CAPTURE */
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 14px; }
+  .card-title { font-size: 14px; font-weight: 600; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center; }
+  .cam-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-bottom: 14px; }
+  @media (max-width: 860px) { .cam-grid { grid-template-columns: 1fr; } }
+  .cam-stage {
+    height: 220px; background: #04070d; border-radius: 8px; border: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: center; overflow: hidden; margin-bottom: 10px;
+  }
+  .cam-stage img { max-width: 100%; max-height: 100%; object-fit: contain; }
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .row3 { display: grid; grid-template-columns: 1fr 74px 96px; gap: 8px; }
+  .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
+  .field label { font-size: 11.5px; color: var(--text-2); }
+
+  /* TAB 3: LOCAL RECORDS */
+  .kpi-strip { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 14px; }
+  @media (max-width: 780px) { .kpi-strip { grid-template-columns: repeat(2, 1fr); } }
+  .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 9px; padding: 13px 15px; }
+  .kpi .kl { font-size: 11.5px; color: var(--text-2); margin-bottom: 6px; }
+  .kpi .kv { font-size: 22px; font-weight: 700; }
+
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 9px 11px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th { font-size: 11.5px; color: var(--muted); font-weight: 500; white-space: nowrap; }
+  tbody tr:hover td { background: rgba(255,255,255,.025); }
+
+  /* FORMS & BUTTONS */
+  input, select {
+    background: var(--bg); border: 1px solid var(--border-strong); color: var(--text);
+    padding: 6px 9px; border-radius: 6px; font-size: 12px; width: 100%; font-family: inherit;
+  }
+  input:focus, select:focus { outline: none; border-color: var(--primary); }
+  .chk { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); cursor: pointer; white-space: nowrap; }
+  .chk input { width: auto; }
+
+  .btn {
+    border: 1px solid var(--border-strong); border-radius: 6px; padding: 6px 11px;
+    font-size: 12px; font-weight: 500; cursor: pointer; color: var(--text);
+    background: rgba(255,255,255,.03); text-decoration: none;
+    display: inline-flex; align-items: center; justify-content: center; white-space: nowrap;
+    transition: transform .13s var(--ease-spring), background .14s, border-color .14s;
+    user-select: none;
+  }
+  .btn:hover:not(:disabled) { background: rgba(255,255,255,.08); }
+  .btn:active:not(:disabled) { transform: scale(0.972); }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .btn-primary { background: var(--primary); border-color: var(--primary); color: #fff; font-weight: 550; }
+  .btn-primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
+  .btn-stop { background: #dc2626; border-color: #dc2626; color: #fff; font-weight: 550; }
+  .btn-stop:hover:not(:disabled) { background: #b91c1c; border-color: #b91c1c; }
+  .btn-go { width: 100%; padding: 9px 12px; font-size: 13px; }
+  .btn-xs { padding: 4px 8px; font-size: 11.5px; border-radius: 5px; }
+  .btn-link { border: none; background: transparent; color: var(--text-2); padding: 4px 8px; }
+  .btn-link:hover { color: var(--text); background: rgba(255,255,255,.05); }
+
+  .tag {
+    display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 5px;
+    font-size: 11px; font-weight: 550; white-space: nowrap; border: 1px solid var(--border); color: var(--text-2);
+  }
+  .tag-pass { color: #34d399; border-color: rgba(16,185,129,.28); background: rgba(16,185,129,.08); }
+  .tag-ng { color: #f87171; border-color: rgba(239,68,68,.28); background: rgba(239,68,68,.08); }
+  .tag-blue { color: #93c5fd; border-color: rgba(37,99,235,.32); background: rgba(37,99,235,.12); }
+
+  .toast {
+    position: fixed; top: 64px; right: 18px; background: #1e293b; border: 1px solid var(--border-strong);
+    color: #fff; padding: 9px 14px; border-radius: 8px; font-size: 12.5px; box-shadow: 0 10px 28px rgba(0,0,0,.5);
+    z-index: 99; display: none; animation: toastIn .22s var(--ease-spring);
+  }
+  .lb-bg {
+    position: fixed; inset: 0; background: rgba(3,6,12,.88); backdrop-filter: blur(5px);
+    display: none; flex-direction: column; align-items: center; justify-content: center; z-index: 200; padding: 20px; gap: 10px;
+  }
+  .lb-bg.open { display: flex; }
+  .lb-bg img { max-width: 92vw; max-height: 80vh; border-radius: 8px; border: 1px solid var(--border-strong); background: #000; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="h-left">
+    <div class="brand">
+      <div class="brand-mark">GX</div>
+      <h1>Vision Edge</h1>
+    </div>
+    <nav class="top-tabs" id="top-tabs">
+      <button class="top-tab active" data-tab="detect" onclick="goTab('detect')">实时检测</button>
+      <button class="top-tab" data-tab="capture" onclick="goTab('capture')">相机与采集</button>
+      <button class="top-tab" data-tab="records" onclick="goTab('records')">本机记录 <span class="cnt" id="tab-rec-cnt">0</span></button>
+    </nav>
+  </div>
+  <div class="h-right">
+    <span class="status-item" id="hub-pill"><span class="dot dot-off"></span>连接中</span>
+    <a class="btn btn-link" href="http://localhost:8088" target="_blank">中枢平台 ↗</a>
+  </div>
+</header>
+
+<main>
+  <!-- TAB 1: PURE REALTIME DETECTION (OPERATOR WORKSPACE) -->
+  <section id="view-detect" class="tab-view active">
+    <div class="sub-bar">
+      <div class="seg" id="layout-seg">
+        <button class="active" data-layout="dual" onclick="setLayout('dual')">双工位</button>
+        <button data-layout="STATION-01" onclick="setLayout('STATION-01')">STATION-01</button>
+        <button data-layout="STATION-02" onclick="setLayout('STATION-02')">STATION-02</button>
+      </div>
+      <span style="font-size:12px;color:var(--muted);">作业检测主屏 · 相机参数与样板采集请切至顶部「相机与采集」</span>
+    </div>
+    <div class="stations-grid" id="stations-grid"></div>
+  </section>
+
+  <!-- TAB 2: HIKVISION CAMERA SETUP & SAMPLE CAPTURE -->
+  <section id="view-capture" class="tab-view">
+    <div class="cam-grid" id="cam-grid"></div>
+    <div class="card">
+      <div class="card-title">
+        <span>已采集样板视频</span>
+        <button class="btn btn-xs" onclick="loadCapturedList()">刷新</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>采集时间</th><th>工位</th><th>文件名</th><th>大小</th><th>上传至中枢建模</th></tr></thead>
+          <tbody id="tb-captured"><tr><td colspan="5" style="text-align:center;color:var(--muted);padding:18px;">暂无本地采集视频</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: LOCAL SHIFT RECORDS -->
+  <section id="view-records" class="tab-view">
+    <div class="kpi-strip">
+      <div class="kpi"><div class="kl">本机检测总数</div><div class="kv" id="rk-total">0</div></div>
+      <div class="kpi"><div class="kl">PASS</div><div class="kv" id="rk-pass" style="color:var(--green)">0</div></div>
+      <div class="kpi"><div class="kl">NG</div><div class="kv" id="rk-ng" style="color:var(--red)">0</div></div>
+      <div class="kpi"><div class="kl">直通良率</div><div class="kv" id="rk-yield">-</div></div>
+    </div>
+    <div class="card">
+      <div class="sub-bar" style="margin-bottom:12px;">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <div class="seg" id="rec-flt-seg">
+            <button class="active" onclick="setRecFilter('', this)">全部</button>
+            <button onclick="setRecFilter('NG', this)">NG</button>
+            <button onclick="setRecFilter('PASS', this)">PASS</button>
+          </div>
+          <select id="rec-flt-st" style="width:140px;" onchange="loadLocalRecords()">
+            <option value="">全部工位</option>
+            <option value="STATION-01">STATION-01</option>
+            <option value="STATION-02">STATION-02</option>
+          </select>
+        </div>
+        <a class="btn" href="http://localhost:8088/?view=analytics" target="_blank">中枢 AI 质量分析 ↗</a>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>时间</th><th>工位</th><th>SN</th><th>料号</th><th>判定</th><th>摘要</th><th>同步</th><th>操作</th></tr></thead>
+          <tbody id="tb-local-rec"><tr><td colspan="8" style="text-align:center;color:var(--muted);padding:20px;">本班次暂无检测记录</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div class="lb-bg" id="edge-lb" onclick="if(event.target===this) this.classList.remove('open')">
+  <div style="width:min(960px,92vw);display:flex;justify-content:space-between;align-items:center;">
+    <span id="edge-lb-title" style="font-size:13.5px;font-weight:600;">检测抓拍</span>
+    <button class="btn btn-xs" onclick="document.getElementById('edge-lb').classList.remove('open')">关闭</button>
+  </div>
+  <img id="edge-lb-img" />
+</div>
+
+<canvas id="cap-canvas" style="display:none;"></canvas>
+<div class="toast" id="toast"></div>
+
+<script>
+const STATION_IDS = ['STATION-01', 'STATION-02'];
+const ST = {};
+let desktopList = [];
+let recFilterOverall = '';
+
+STATION_IDS.forEach((sid, idx) => {
+  const ip = idx === 0 ? '192.168.1.64' : '192.168.1.65';
+  ST[sid] = {
+    sid,
+    mode: 'desktop', // Default to desktop for zero-config demo; operator can pick hikvision too
+    running: false,
+    previewing: false,
+    capturing: false,
+    ws: null,
+    camWs: null,
+    camStream: null,
+    camTimer: null,
+    lastPackId: null,
+    manifest: null,
+    defaultIp: ip,
+    hikUrl: `rtsp://admin:12345@${ip}:554/Streaming/Channels/101`,
+  };
+});
+
+function toast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg; t.style.display = 'block';
+  clearTimeout(window._et); window._et = setTimeout(() => t.style.display = 'none', 3200);
+}
+
+function goTab(tab) {
+  document.querySelectorAll('#top-tabs .top-tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  document.querySelectorAll('.tab-view').forEach(v => v.classList.toggle('active', v.id === 'view-' + tab));
+  if (tab === 'capture') loadCapturedList();
+  if (tab === 'records') loadLocalRecords();
+}
+
+function openEdgeLightbox(title, url) {
+  document.getElementById('edge-lb-title').textContent = title;
+  document.getElementById('edge-lb-img').src = url;
+  document.getElementById('edge-lb').classList.add('open');
+}
+
+// =========================================================================
+// BUILD TAB 1 (PURE OPERATOR DETECTION) & TAB 2 (CAMERA & CAPTURE)
+// =========================================================================
+function buildDetectDOM() {
+  document.getElementById('stations-grid').innerHTML = STATION_IDS.map((sid) => `
+    <section class="st-pane" id="pane-${sid}">
+      <div class="st-head">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span class="st-name">${sid}</span>
+          <span class="st-pill" id="pack-${sid}">算法同步中</span>
+        </div>
+        <span style="font-size:12px;color:var(--text-2);" id="shift-${sid}">本班次 0 · 良率 -</span>
+      </div>
+
+      <div class="verdict-banner" id="v-banner-${sid}">
+        <div>
+          <div class="vb-big" id="v-big-${sid}" style="color:var(--muted)">READY</div>
+          <div class="vb-sub" id="v-sub-${sid}">就绪</div>
+        </div>
+        <div class="vb-metrics">
+          <div class="vb-m"><div class="ml">步进</div><div class="mv" id="m-step-${sid}">0 / 0</div></div>
+          <div class="vb-m"><div class="ml">摆正</div><div class="mv" id="m-ang-${sid}">-</div></div>
+          <div class="vb-m"><div class="ml">NG</div><div class="mv" id="m-ng-${sid}">0</div></div>
+        </div>
+      </div>
+
+      <div class="vp-head">
+        <span>实时画面</span>
+        <div class="vp-legend">
+          <span><i class="lg-dot" style="background:#22c55e;"></i>正常</span>
+          <span><i class="lg-dot" style="background:#ef4444;"></i>死灯/错序</span>
+          <span><i class="lg-dot" style="background:#facc15;"></i>串亮</span>
+          <span><i class="lg-dot" style="background:#e879f9;"></i>色偏</span>
+        </div>
+      </div>
+      <div class="vp-canvas">
+        <video id="raw-cam-${sid}" autoplay muted playsinline style="display:none;"></video>
+        <img id="live-img-${sid}" style="display:none;cursor:zoom-in;" onclick="openEdgeLightbox('${sid} 检测画面', this.src)" />
+        <div class="vp-empty" id="vp-empty-${sid}">等待触发检测</div>
+      </div>
+      <div class="prog-track"><div class="prog-bar" id="prog-${sid}"></div></div>
+
+      <!-- CLEAN 2-ROW OPERATOR FOOTER (zero camera config clutter!) -->
+      <div class="op-bar">
+        <div class="op-row">
+          <select id="src-sel-${sid}" style="max-width:130px;" onchange="onSrcChange('${sid}', this.value)">
+            <option value="desktop" selected>桌面样本</option>
+            <option value="hikvision">海康相机流</option>
+            <option value="upload">上传视频</option>
+            <option value="camera">本机摄像头</option>
+          </select>
+          <select id="desk-vid-${sid}" style="flex:2;"></select>
+          <input type="file" id="up-vid-${sid}" accept=".mp4,.avi,.mov" style="display:none;flex:2;" />
+          <span id="hik-badge-${sid}" style="display:none;font-size:11.5px;color:var(--text-2);flex:2;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">已绑定相机流</span>
+        </div>
+        <div class="op-row">
+          <input id="sn-${sid}" placeholder="产品 SN（留空自动生成）" />
+          <select id="play-speed-${sid}" style="max-width:96px;">
+            <option value="1.0">1.0x</option>
+            <option value="1.5" selected>1.5x</option>
+            <option value="0.5">0.5x</option>
+          </select>
+          <label class="chk"><input type="checkbox" id="tilt-${sid}" /> 歪放 +12.5°</label>
+        </div>
+        <button class="btn btn-primary btn-go" id="btn-run-${sid}" onclick="toggleRun('${sid}')">开始检测</button>
+      </div>
+
+      <div class="fp-bar" id="fp-bar-${sid}">
+        <input id="fp-note-${sid}" placeholder="误判说明（可选）" />
+        <button class="btn" id="fp-btn-${sid}" onclick="pushFpVideo('${sid}')">误判视频反推</button>
+        <a class="btn btn-link" id="fp-link-${sid}" target="_blank" style="display:none;color:#93c5fd;">去中枢 AI 调优 ↗</a>
+      </div>
+      <div class="ng-strip" id="ng-strip-${sid}"></div>
+
+      <details class="log-fold">
+        <summary>步骤判定日志</summary>
+        <div class="log-box" id="log-${sid}"><span style="color:var(--muted)">${sid} 就绪</span></div>
+      </details>
+    </section>
+  `).join('');
+}
+
+function buildCaptureDOM() {
+  document.getElementById('cam-grid').innerHTML = STATION_IDS.map((sid) => `
+    <div class="card" style="margin-bottom:0;">
+      <div class="card-title">
+        <span>${sid} · 海康网络相机</span>
+        <span class="tag" id="cap-st-${sid}">待机</span>
+      </div>
+      <div class="cam-stage">
+        <img id="cam-img-${sid}" style="display:none;" />
+        <span id="cam-empty-${sid}" style="color:var(--muted);font-size:12px;">点击「测试连通」或「实时取景」查看相机画面</span>
+      </div>
+      <div class="row3">
+        <div class="field"><label>相机 IP</label><input id="hik-ip-${sid}" value="${ST[sid].defaultIp}" oninput="syncHikUrl('${sid}')" /></div>
+        <div class="field"><label>端口</label><input id="hik-port-${sid}" value="554" oninput="syncHikUrl('${sid}')" /></div>
+        <div class="field">
+          <label>码流</label>
+          <select id="hik-ch-${sid}" onchange="syncHikUrl('${sid}')">
+            <option value="101">101 主码流</option>
+            <option value="102">102 子码流</option>
+          </select>
+        </div>
+      </div>
+      <div class="row2">
+        <div class="field"><label>账号</label><input id="hik-user-${sid}" value="admin" oninput="syncHikUrl('${sid}')" /></div>
+        <div class="field"><label>密码</label><input id="hik-pwd-${sid}" type="password" value="12345" oninput="syncHikUrl('${sid}')" /></div>
+      </div>
+      <div class="field">
+        <label>RTSP / HTTP 流地址</label>
+        <input id="hik-url-${sid}" value="${ST[sid].hikUrl}" oninput="ST['${sid}'].hikUrl=this.value;updateHikBadge('${sid}')" />
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
+        <button class="btn" id="btn-test-${sid}" onclick="testHikStream('${sid}')">测试连通</button>
+        <button class="btn" id="btn-prev-${sid}" onclick="toggleHikPreview('${sid}')">实时取景</button>
+        <button class="btn btn-primary" id="btn-cap-${sid}" onclick="toggleCaptureVideo('${sid}')">采集样板视频</button>
+        <button class="btn" onclick="fillMockHik('${sid}')">模拟海康流</button>
+      </div>
+    </div>
+  `).join('');
+}
+
+function setLayout(mode) {
+  const grid = document.getElementById('stations-grid');
+  document.querySelectorAll('#layout-seg button').forEach(b => b.classList.toggle('active', b.dataset.layout === mode));
+  if (mode === 'dual') {
+    grid.classList.remove('single');
+    STATION_IDS.forEach(sid => document.getElementById('pane-' + sid).classList.remove('hidden'));
+  } else {
+    grid.classList.add('single');
+    STATION_IDS.forEach(sid => document.getElementById('pane-' + sid).classList.toggle('hidden', sid !== mode));
+  }
+}
+
+function onSrcChange(sid, val) {
+  stopDetect(sid);
+  ST[sid].mode = val;
+  document.getElementById(`desk-vid-${sid}`).style.display = val === 'desktop' ? 'block' : 'none';
+  document.getElementById(`up-vid-${sid}`).style.display = val === 'upload' ? 'block' : 'none';
+  document.getElementById(`hik-badge-${sid}`).style.display = val === 'hikvision' ? 'block' : 'none';
+  document.getElementById(`play-speed-${sid}`).style.display = val === 'desktop' ? 'block' : 'none';
+  updateHikBadge(sid);
+}
+
+function updateHikBadge(sid) {
+  const el = document.getElementById(`hik-badge-${sid}`);
+  if (el) el.textContent = ST[sid].hikUrl;
+}
+
+function syncHikUrl(sid) {
+  const ip = document.getElementById(`hik-ip-${sid}`).value.trim() || ST[sid].defaultIp;
+  const port = document.getElementById(`hik-port-${sid}`).value.trim() || '554';
+  const user = encodeURIComponent(document.getElementById(`hik-user-${sid}`).value.trim() || 'admin');
+  const pwd = encodeURIComponent(document.getElementById(`hik-pwd-${sid}`).value);
+  const ch = document.getElementById(`hik-ch-${sid}`).value || '101';
+  const url = `rtsp://${pwd ? user+':'+pwd : user}@${ip}:${port}/Streaming/Channels/${ch}`;
+  document.getElementById(`hik-url-${sid}`).value = url;
+  ST[sid].hikUrl = url;
+  updateHikBadge(sid);
+}
+
+function pickRecommendedVideo(sid) {
+  const code = ST[sid].manifest ? ST[sid].manifest.model_code : '';
+  if (code.includes('1864')) return 'Video_20261119133727624.mp4';
+  if (code.includes('NONDARK')) return '右Video_20261116152609519.avi';
+  if (code.includes('COLOR')) return 'Video_20260520165703980.avi';
+  return desktopList.length ? desktopList[0].filename : 'Video_20261119133727624.mp4';
+}
+
+function fillMockHik(sid) {
+  const fn = pickRecommendedVideo(sid);
+  const base = location.origin.replace('://localhost:', '://127.0.0.1:');
+  const url = `${base}/api/mock_hikvision/${encodeURIComponent(fn)}?speed=1.5`;
+  document.getElementById(`hik-url-${sid}`).value = url;
+  ST[sid].hikUrl = url;
+  updateHikBadge(sid);
+  toast(`${sid} 已填入模拟海康流`);
+}
+
+// =========================================================================
+// CAMERA TEST, PREVIEW & CAPTURE (TAB 2)
+// =========================================================================
+function stopCamTool(sid) {
+  if (ST[sid].camWs && ST[sid].camWs.readyState === WebSocket.OPEN) {
+    try { ST[sid].camWs.send(JSON.stringify({ type: 'stop' })); } catch (e) {}
+  }
+  ST[sid].previewing = false;
+  ST[sid].capturing = false;
+  const pb = document.getElementById(`btn-prev-${sid}`);
+  if (pb) pb.textContent = '实时取景';
+  const cb = document.getElementById(`btn-cap-${sid}`);
+  if (cb) { cb.className = 'btn btn-primary'; cb.textContent = '采集样板视频'; }
+}
+
+async function testHikStream(sid) {
+  const url = document.getElementById(`hik-url-${sid}`).value.trim();
+  if (!url) return toast('请填写流地址');
+  const btn = document.getElementById(`btn-test-${sid}`);
+  btn.disabled = true; btn.textContent = '连接中...';
+  try {
+    const r = await (await fetch('/api/hikvision/test', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ stream_url: url })
+    })).json();
+    if (!r.ok) return toast(r.error);
+    document.getElementById(`cam-empty-${sid}`).style.display = 'none';
+    const img = document.getElementById(`cam-img-${sid}`);
+    img.src = 'data:image/jpeg;base64,' + r.snapshot_b64;
+    img.style.display = 'block';
+    document.getElementById(`cap-st-${sid}`).className = 'tag tag-pass';
+    document.getElementById(`cap-st-${sid}`).textContent = `${r.width}×${r.height} · ${r.fps}fps`;
+    toast(`${sid} 连通成功`);
+  } finally {
+    btn.disabled = false; btn.textContent = '测试连通';
+  }
+}
+
+function toggleHikPreview(sid) {
+  if (ST[sid].previewing) { stopCamTool(sid); return; }
+  stopCamTool(sid);
+  const url = document.getElementById(`hik-url-${sid}`).value.trim();
+  if (!url) return toast('请填写流地址');
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const ws = new WebSocket(`${proto}://${location.host}/ws/hikvision_stream`);
+  ST[sid].camWs = ws; ST[sid].previewing = true;
+  document.getElementById(`btn-prev-${sid}`).textContent = '停止取景';
+  document.getElementById(`cam-empty-${sid}`).style.display = 'none';
+  document.getElementById(`cam-img-${sid}`).style.display = 'block';
+  ws.onopen = () => ws.send(JSON.stringify({ station_id: sid, stream_url: url, mode: 'preview' }));
+  ws.onmessage = e => {
+    const d = JSON.parse(e.data);
+    if (d.type === 'preview_frame') document.getElementById(`cam-img-${sid}`).src = 'data:image/jpeg;base64,' + d.jpg_b64;
+    else if (d.type === 'error') { toast(d.msg); stopCamTool(sid); }
+    else if (d.type === 'preview_ended') stopCamTool(sid);
+  };
+  ws.onclose = () => { ST[sid].previewing = false; document.getElementById(`btn-prev-${sid}`).textContent = '实时取景'; };
+}
+
+function toggleCaptureVideo(sid) {
+  if (ST[sid].capturing) { stopCamTool(sid); return; }
+  stopCamTool(sid);
+  const url = document.getElementById(`hik-url-${sid}`).value.trim();
+  if (!url) return toast('请填写流地址或点「模拟海康流」');
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const ws = new WebSocket(`${proto}://${location.host}/ws/capture_video`);
+  ST[sid].camWs = ws; ST[sid].capturing = true;
+  const cb = document.getElementById(`btn-cap-${sid}`);
+  cb.className = 'btn btn-stop'; cb.textContent = '停止采集';
+  document.getElementById(`cam-empty-${sid}`).style.display = 'none';
+  document.getElementById(`cam-img-${sid}`).style.display = 'block';
+  document.getElementById(`cap-st-${sid}`).className = 'tag tag-ng';
+  document.getElementById(`cap-st-${sid}`).textContent = 'REC 采集中';
+  ws.onopen = () => ws.send(JSON.stringify({ station_id: sid, stream_url: url }));
+  ws.onmessage = e => {
+    const d = JSON.parse(e.data);
+    if (d.type === 'cap_frame') {
+      document.getElementById(`cam-img-${sid}`).src = 'data:image/jpeg;base64,' + d.jpg_b64;
+      document.getElementById(`cap-st-${sid}`).textContent = `REC ${d.elapsed_s}s · ${d.frames}帧`;
+    } else if (d.type === 'cap_done') {
+      ST[sid].capturing = false;
+      cb.className = 'btn btn-primary'; cb.textContent = '采集样板视频';
+      document.getElementById(`cap-st-${sid}`).className = 'tag tag-pass';
+      document.getElementById(`cap-st-${sid}`).textContent = `已保存 ${d.duration_s}s`;
+      toast(`已采集 ${d.filename} (${d.size_mb}MB)`);
+      loadCapturedList();
+    } else if (d.type === 'error') {
+      toast(d.msg); stopCamTool(sid);
+    }
+  };
+  ws.onclose = () => { ST[sid].capturing = false; cb.className = 'btn btn-primary'; cb.textContent = '采集样板视频'; };
+}
+
+async function loadCapturedList() {
+  const rows = await (await fetch('/api/captured_list')).json();
+  document.getElementById('tb-captured').innerHTML = rows.length ? rows.map((r, i) => `
+    <tr>
+      <td style="color:var(--muted);white-space:nowrap;">${r.created_at}</td>
+      <td style="white-space:nowrap;">${r.station_id}</td>
+      <td style="font-family:monospace;font-size:12px;">${r.filename}</td>
+      <td style="white-space:nowrap;">${r.size_mb} MB</td>
+      <td style="white-space:nowrap;">
+        <div style="display:flex;gap:6px;align-items:center;">
+          <input id="cap-mc-${i}" placeholder="料号编码" style="width:120px;padding:4px 8px;" />
+          <button class="btn btn-primary btn-xs" id="cap-up-${i}" onclick="pushCapturedRow(${i}, '${r.station_id}', '${r.filename}')">传中枢建模</button>
+          <a class="btn btn-xs" href="${r.download_url}" download>下载</a>
+          <a class="btn btn-link btn-xs" id="cap-go-${i}" target="_blank" style="display:none;color:#93c5fd;">去建模 ↗</a>
+        </div>
+      </td>
+    </tr>
+  `).join('') : '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:18px;">暂无本地采集视频</td></tr>';
+}
+
+async function pushCapturedRow(idx, sid, filename) {
+  const code = document.getElementById(`cap-mc-${idx}`).value.trim().toUpperCase();
+  if (!code) return toast('请先输入料号编码');
+  const btn = document.getElementById(`cap-up-${idx}`);
+  btn.disabled = true; btn.textContent = '上传中';
+  try {
+    const r = await (await fetch('/api/captured/push_to_hub', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ station_id: sid, model_code: code, filename })
+    })).json();
+    if (!r.ok) throw new Error(r.detail || '上传失败');
+    btn.textContent = '已上传';
+    const go = document.getElementById(`cap-go-${idx}`);
+    go.href = r.hub_build_url; go.style.display = 'inline-flex';
+    toast(`已上传至中枢料号 ${code}`);
+  } catch (e) {
+    btn.disabled = false; btn.textContent = '传中枢建模';
+    toast(e.message);
+  }
+}
+
+// =========================================================================
+// LIVE DETECTION ENGINE (TAB 1)
+// =========================================================================
+function logLine(sid, html) {
+  const b = document.getElementById(`log-${sid}`);
+  b.innerHTML += `<div>${html}</div>`; b.scrollTop = b.scrollHeight;
+}
+function setRunUI(sid, running) {
+  ST[sid].running = running;
+  const b = document.getElementById(`btn-run-${sid}`);
+  b.className = running ? 'btn btn-stop btn-go' : 'btn btn-primary btn-go';
+  b.textContent = running ? '停止检测' : '开始检测';
+}
+function stopDetect(sid) {
+  const s = ST[sid];
+  if (s.camTimer) { clearInterval(s.camTimer); s.camTimer = null; }
+  if (s.ws && s.ws.readyState === WebSocket.OPEN) { try { s.ws.send(JSON.stringify({ type: 'stop' })); } catch (e) {} }
+  setRunUI(sid, false);
+}
+function toggleRun(sid) { ST[sid].running ? stopDetect(sid) : startRun(sid); }
+
+async function startRun(sid) {
+  stopDetect(sid);
+  const s = ST[sid];
+  document.getElementById(`log-${sid}`).innerHTML = '';
+  document.getElementById(`ng-strip-${sid}`).innerHTML = '';
+  document.getElementById(`fp-bar-${sid}`).style.display = 'none';
+  document.getElementById(`fp-link-${sid}`).style.display = 'none';
+  document.getElementById(`fp-btn-${sid}`).disabled = false;
+  document.getElementById(`fp-btn-${sid}`).textContent = '误判视频反推';
+  document.getElementById(`prog-${sid}`).style.width = '0%';
+  document.getElementById(`v-banner-${sid}`).className = 'verdict-banner vb-live';
+  document.getElementById(`v-big-${sid}`).textContent = 'RUNNING';
+  document.getElementById(`v-big-${sid}`).style.color = '#60a5fa';
+  document.getElementById(`v-sub-${sid}`).textContent = '实时检测中';
+  document.getElementById(`m-ng-${sid}`).textContent = '0';
+
+  const sn = document.getElementById(`sn-${sid}`).value;
+  const tilt = document.getElementById(`tilt-${sid}`).checked;
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+
+  if (s.mode === 'camera') { await startCamRun(sid, sn); return; }
+
+  document.getElementById(`raw-cam-${sid}`).style.display = 'none';
+  document.getElementById(`vp-empty-${sid}`).style.display = 'none';
+  document.getElementById(`live-img-${sid}`).style.display = 'block';
+
+  if (s.mode === 'hikvision') {
+    const url = ST[sid].hikUrl.trim();
+    if (!url) { setRunUI(sid, false); return toast('请先在「相机与采集」配置海康流地址'); }
+    const ws = new WebSocket(`${proto}://${location.host}/ws/hikvision_stream`);
+    s.ws = ws; setRunUI(sid, true);
+    ws.onopen = () => ws.send(JSON.stringify({ station_id: sid, stream_url: url, mode: 'inspect', sn, simulate_tilt: tilt }));
+    ws.onmessage = e => onWsMsg(sid, JSON.parse(e.data));
+    ws.onclose = () => setRunUI(sid, false);
+    return;
+  }
+
+  let sourceType = 'desktop', filename = document.getElementById(`desk-vid-${sid}`).value;
+  if (s.mode === 'upload') {
+    const f = document.getElementById(`up-vid-${sid}`).files[0];
+    if (!f) { setRunUI(sid, false); return toast('请选择视频文件'); }
+    const fd = new FormData(); fd.append('file', f);
+    const up = await (await fetch('/api/upload_temp_video', { method: 'POST', body: fd })).json();
+    sourceType = 'upload'; filename = up.temp_name;
+  }
+
+  const ws = new WebSocket(`${proto}://${location.host}/ws/stream_video`);
+  s.ws = ws; setRunUI(sid, true);
+  ws.onopen = () => ws.send(JSON.stringify({
+    station_id: sid, source_type: sourceType, filename, sn, simulate_tilt: tilt,
+    speed: parseFloat(document.getElementById(`play-speed-${sid}`).value || '1.5'),
+  }));
+  ws.onmessage = e => onWsMsg(sid, JSON.parse(e.data));
+  ws.onclose = () => setRunUI(sid, false);
+}
+
+async function startCamRun(sid, sn) {
+  const s = ST[sid];
+  if (!s.camStream) {
+    try {
+      s.camStream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, frameRate: 30 }, audio: false });
+      document.getElementById(`raw-cam-${sid}`).srcObject = s.camStream;
+    } catch (e) { setRunUI(sid, false); return toast('无法打开摄像头: ' + e.message); }
+  }
+  const v = document.getElementById(`raw-cam-${sid}`), c = document.getElementById('cap-canvas');
+  const grab = () => {
+    c.width = 640; c.height = Math.round((v.videoHeight / (v.videoWidth || 1)) * 640) || 480;
+    c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+    return c.toDataURL('image/jpeg', 0.78).split(',')[1];
+  };
+  document.getElementById(`vp-empty-${sid}`).style.display = 'none';
+  document.getElementById(`live-img-${sid}`).style.display = 'block';
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const ws = new WebSocket(`${proto}://${location.host}/ws/live_camera`);
+  s.ws = ws; setRunUI(sid, true);
+  ws.onopen = () => {
+    ws.send(JSON.stringify({ type: 'start', station_id: sid, sn, fps: 12.0, bg_jpg_b64: grab() }));
+    s.camTimer = setInterval(() => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'frame', jpg_b64: grab() })); }, 85);
+  };
+  ws.onmessage = e => onWsMsg(sid, JSON.parse(e.data));
+  ws.onclose = () => { if (s.camTimer) { clearInterval(s.camTimer); s.camTimer = null; } setRunUI(sid, false); };
+}
+
+function onWsMsg(sid, d) {
+  if (d.type === 'error') {
+    document.getElementById(`v-banner-${sid}`).className = 'verdict-banner vb-ng';
+    document.getElementById(`v-big-${sid}`).textContent = 'ERROR';
+    document.getElementById(`v-big-${sid}`).style.color = '#f87171';
+    document.getElementById(`v-sub-${sid}`).textContent = d.msg;
+    toast(`${sid}: ${d.msg}`); setRunUI(sid, false); return;
+  }
+  if (d.type === 'frame') {
+    document.getElementById(`live-img-${sid}`).src = 'data:image/jpeg;base64,' + d.jpg_b64;
+    document.getElementById(`m-step-${sid}`).textContent = `${d.step} / ${d.total_steps}`;
+    document.getElementById(`m-ang-${sid}`).textContent = d.aligned ? `${d.angle_deg>=0?'+':''}${d.angle_deg}°` : '追踪中';
+    document.getElementById(`m-ng-${sid}`).textContent = d.ng_count;
+    document.getElementById(`m-ng-${sid}`).style.color = d.ng_count > 0 ? 'var(--red)' : 'var(--text)';
+    if (d.total_frames) document.getElementById(`prog-${sid}`).style.width = Math.min(100, d.frame_idx * 100 / d.total_frames).toFixed(1) + '%';
+    else if (d.total_steps) document.getElementById(`prog-${sid}`).style.width = Math.min(100, d.step * 100 / d.total_steps).toFixed(1) + '%';
+    if (d.ng_count > 0) {
+      document.getElementById(`v-banner-${sid}`).className = 'verdict-banner vb-ng';
+      document.getElementById(`v-big-${sid}`).textContent = `NG (${d.ng_count})`;
+      document.getElementById(`v-big-${sid}`).style.color = '#f87171';
+    }
+    if (d.events && d.events.length) {
+      d.events.forEach(ev => logLine(sid, ev.status === 'NG' ? `<span class="ev-ng">NG  Step ${ev.step}: ${ev.reason}</span>` : `<span class="ev-ok">OK  Step ${ev.step}</span>`));
+    }
+    return;
+  }
+  if (d.type === 'final') {
+    if (ST[sid].camTimer) { clearInterval(ST[sid].camTimer); ST[sid].camTimer = null; }
+    setRunUI(sid, false);
+    document.getElementById(`prog-${sid}`).style.width = '100%';
+    const ok = (d.overall === 'PASS');
+    document.getElementById(`v-banner-${sid}`).className = 'verdict-banner ' + (ok ? 'vb-pass' : 'vb-ng');
+    document.getElementById(`v-big-${sid}`).textContent = ok ? 'PASS' : `NG (${d.ng_count})`;
+    document.getElementById(`v-big-${sid}`).style.color = ok ? '#34d399' : '#f87171';
+    document.getElementById(`v-sub-${sid}`).textContent = `${d.sn} · ${d.model_code} ${d.pack_version} · ${d.hub_reported ? '已上报' : '离线缓存'}`;
+    document.getElementById(`m-ang-${sid}`).textContent = `${d.angle_deg>=0?'+':''}${d.angle_deg}°`;
+    document.getElementById(`m-ng-${sid}`).textContent = d.ng_count;
+    if (d.overview_jpg_b64) {
+      document.getElementById(`live-img-${sid}`).src = 'data:image/jpeg;base64,' + d.overview_jpg_b64;
+      document.getElementById(`live-img-${sid}`).style.display = 'block';
+    }
+    if (d.ng_cards_b64 && d.ng_cards_b64.length) {
+      document.getElementById(`ng-strip-${sid}`).innerHTML = d.ng_cards_b64.map(c => `
+        <div class="ng-card" onclick="document.getElementById('live-img-${sid}').src='data:image/jpeg;base64,${c.jpg_b64}'">
+          <div class="nt">Step ${c.step}: ${c.reason}</div>
+          <img src="data:image/jpeg;base64,${c.jpg_b64}" />
+        </div>
+      `).join('');
+    }
+    if (!ok && d.can_push_fp) {
+      document.getElementById(`fp-bar-${sid}`).style.display = 'flex';
+      const firstReason = (d.defects && d.defects.length) ? `Step ${d.defects[0].step}: ${d.defects[0].reason}` : '';
+      document.getElementById(`fp-note-${sid}`).value = firstReason ? `误报: ${firstReason}` : '';
+    }
+    logLine(sid, `<span class="ev-sys">[DONE] ${d.overall} (NG=${d.ng_count}, ECC=${d.ecc})</span>`);
+    pollStatus();
+    loadLocalRecords();
+  }
+}
+
+async function pushFpVideo(sid, localId='', btnEl=null) {
+  const btn = btnEl || document.getElementById(`fp-btn-${sid}`);
+  const link = btnEl ? null : document.getElementById(`fp-link-${sid}`);
+  const note = btnEl ? '本机记录误判反推' : document.getElementById(`fp-note-${sid}`).value.trim();
+  btn.disabled = true; btn.textContent = '反推中';
+  try {
+    const r = await (await fetch('/api/push_fp_video', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ station_id: sid, note, local_id: localId })
+    })).json();
+    if (!r.ok) throw new Error(r.detail || '反推失败');
+    btn.textContent = '已反推';
+    if (link) { link.href = r.hub_workbench_url; link.style.display = 'inline-flex'; }
+    toast(`${sid} 误判视频已反推至中枢`);
+    loadLocalRecords();
+  } catch (e) {
+    btn.disabled = false; btn.textContent = '误判视频反推';
+    toast(e.message);
+  }
+}
+
+// =========================================================================
+// TAB 3: LOCAL SHIFT RECORDS
+// =========================================================================
+function setRecFilter(val, btn) {
+  recFilterOverall = val;
+  document.querySelectorAll('#rec-flt-seg button').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  loadLocalRecords();
+}
+
+async function loadLocalRecords() {
+  const sid = document.getElementById('rec-flt-st').value;
+  const [allRows, rows] = await Promise.all([
+    (await fetch('/api/local_records')).json(),
+    (await fetch(`/api/local_records?station_id=${encodeURIComponent(sid)}&overall=${encodeURIComponent(recFilterOverall)}`)).json()
+  ]);
+  document.getElementById('tab-rec-cnt').textContent = allRows.length;
+  const pCnt = allRows.filter(r => r.overall === 'PASS').length;
+  const nCnt = allRows.length - pCnt;
+  document.getElementById('rk-total').textContent = allRows.length;
+  document.getElementById('rk-pass').textContent = pCnt;
+  document.getElementById('rk-ng').textContent = nCnt;
+  document.getElementById('rk-yield').textContent = allRows.length ? ((pCnt * 100) / allRows.length).toFixed(1) + '%' : '-';
+
+  document.getElementById('tb-local-rec').innerHTML = rows.length ? rows.map(r => `
+    <tr>
+      <td style="color:var(--muted);white-space:nowrap;">${r.created_at}</td>
+      <td style="white-space:nowrap;">${r.station_id}</td>
+      <td style="font-weight:600;white-space:nowrap;">${r.sn}</td>
+      <td style="white-space:nowrap;">${r.model_code} <span style="color:var(--muted);">${r.pack_version}</span></td>
+      <td style="white-space:nowrap;"><span class="tag ${r.overall==='PASS'?'tag-pass':'tag-ng'}">${r.overall}${r.ng_count>0?' '+r.ng_count:''}</span></td>
+      <td style="font-size:12px;color:${r.overall==='NG'?'#fca5a5':'var(--muted)'};">${r.defects && r.defects.length ? `Step ${r.defects[0].step}: ${r.defects[0].reason}` : `${r.checked_steps} 步正常`}</td>
+      <td style="white-space:nowrap;"><span class="tag ${r.hub_reported?'tag-pass':''}">${r.hub_reported?'已上报':'离线缓存'}</span></td>
+      <td style="white-space:nowrap;">
+        <button class="btn btn-xs" onclick="openEdgeLightbox('${r.sn} · ${r.model_code}', '${r.overview_url}')">看图</button>
+        ${r.overall==='NG' && r.can_push_fp ? `<button class="btn btn-xs" ${r.fp_pushed?'disabled':''} onclick="pushFpVideo('${r.station_id}', '${r.local_id}', this)">${r.fp_pushed?'已反推':'反推中枢'}</button>` : ''}
+      </td>
+    </tr>
+  `).join('') : '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:20px;">暂无符合条件的记录</td></tr>';
+}
+
+async function loadDesktop() {
+  desktopList = await (await fetch('/api/desktop_videos')).json();
+  const opts = desktopList.map(v => `<option value="${v.filename}">${v.filename}</option>`).join('');
+  STATION_IDS.forEach(sid => { const el = document.getElementById(`desk-vid-${sid}`); if (el) el.innerHTML = opts; });
+}
+
+async function pollStatus() {
+  try {
+    const data = await (await fetch('/api/status')).json();
+    document.getElementById('hub-pill').innerHTML = data.hub_online
+      ? '<span class="dot dot-on"></span><span>中枢在线</span>'
+      : '<span class="dot dot-off"></span><span>离线模式</span>';
+    STATION_IDS.forEach(sid => {
+      const s = data.stations && data.stations[sid];
+      if (!s) return;
+      const yr = s.total_run ? ((s.pass_run * 100) / s.total_run).toFixed(1) + '%' : '-';
+      document.getElementById(`shift-${sid}`).textContent = `本班次 ${s.total_run} · 良率 ${yr}`;
+      if (s.manifest) {
+        ST[sid].manifest = s.manifest;
+        document.getElementById(`pack-${sid}`).textContent = `${s.manifest.model_code} ${s.manifest.version} · ${s.manifest.step_count}步`;
+        if (ST[sid].lastPackId !== null && ST[sid].lastPackId !== s.loaded_pack_id) {
+          toast(`${sid} 已切换算法: ${s.manifest.model_code} ${s.manifest.version}`);
+        }
+        ST[sid].lastPackId = s.loaded_pack_id;
+      }
+    });
+  } catch (e) {}
+}
+
+buildDetectDOM();
+buildCaptureDOM();
+const urlSt = new URLSearchParams(location.search).get('station');
+if (urlSt && STATION_IDS.includes(urlSt.toUpperCase())) setLayout(urlSt.toUpperCase());
+
+loadDesktop();
+pollStatus();
+loadLocalRecords();
+setInterval(pollStatus, 2500);
+</script>
+</body>
+</html>

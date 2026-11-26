@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# Local runtime storage, videos, caches & DB
+storage/
+edge_cache/
+*.db
+*.db-shm
+*.db-wal
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.zip
+*.log
+
+# OS & Editor
+.DS_Store
+.vscode/
+.idea/
+.env
+.env.local
