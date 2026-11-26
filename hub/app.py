@@ -3,22 +3,27 @@ import json
 import time
 import shutil
 import base64
+import asyncio
 import datetime
 from typing import Optional
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
+from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from hub import db
 from hub import agent_runner
 from hub import quality_agent
+from hub.services import storage_gc, solution_router, vlm_annotator
 from core import vision_engine as ve
 from core import pack_manager as pm
+from core.scenes import get_scene, list_scenes
+from core.runtime.onnx_runner import inspect_onnx_bytes
 
 db.init_db()
 
-app = FastAPI(title="国星视觉质检中枢平台 (Vision Hub MVP)")
+app = FastAPI(title="国星视觉质检中枢平台 (Vision Hub v2.0)")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -28,6 +33,22 @@ app.add_middleware(
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 DESKTOP_DIR = os.path.expanduser("~/Desktop")
+if os.path.isdir(STATIC_DIR):
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+@app.on_event("startup")
+async def _start_periodic_gc():
+    async def _gc_loop():
+        while True:
+            try:
+                await asyncio.sleep(3600)
+                await asyncio.to_thread(storage_gc.run_storage_gc)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                print(f"[GC LOOP ERR] {e}")
+    asyncio.create_task(_gc_loop())
 
 
 class ModelCreate(BaseModel):
@@ -77,6 +98,9 @@ class ReportResultReq(BaseModel):
     total_ms: float
     overview_jpg_b64: str = ""
     ng_cards_b64: list = []
+    scene_type: str = "led_marquee"
+    metrics: dict = {}
+    reported_at: str = ""
 
 
 class FlagFpReq(BaseModel):
@@ -395,16 +419,15 @@ async def push_fp_video(
     conn.commit()
     conn.close()
 
-    # AI-Native Event-Driven Trigger: automatically run background diagnosis & 3-way guard regression proposal!
-    import asyncio
-    async def _bg_propose():
-        try:
-            await asyncio.to_thread(agent_runner.generate_proactive_fp_proposal, code, vid_id, rid, note_txt)
-        except Exception as e:
-            print(f"[AI-NATIVE PROPOSE] {code} background diagnosis skipped: {e}")
-    asyncio.create_task(_bg_propose())
+    # AI-Native Event-Driven Trigger: bounded single-worker queue + 10-min debounce per model!
+    queued = solution_router.enqueue_background_job(
+        f"fp:{code}",
+        agent_runner.generate_proactive_fp_proposal,
+        code, vid_id, rid, note_txt,
+        debounce_sec=600.0,
+    )
 
-    return {"ok": True, "video_id": vid_id, "model_code": code, "result_id": rid, "auto_proposal_queued": True}
+    return {"ok": True, "video_id": vid_id, "model_code": code, "result_id": rid, "auto_proposal_queued": queued}
 
 
 @app.post("/api/videos/upload")
@@ -612,7 +635,12 @@ def download_pack(pack_id: int):
     conn.close()
     if not row or not os.path.isfile(row["zip_path"]):
         raise HTTPException(404, "算法包文件不存在")
-    return FileResponse(row["zip_path"], filename=f"PKG_{row['model_code']}_{row['version']}.zip")
+    sha = row["sha256_zip"] or pm.compute_file_sha256(row["zip_path"])
+    return FileResponse(
+        row["zip_path"],
+        filename=f"PKG_{row['model_code']}_{row['version']}.zip",
+        headers={"X-Pack-Sha256": sha},
+    )
 
 
 @app.get("/api/antigravity_prompt/{model_code}")
@@ -637,7 +665,7 @@ def get_antigravity_prompt(model_code: str):
 def list_stations():
     conn = db.get_conn()
     rows = [dict(r) for r in conn.execute("SELECT * FROM stations ORDER BY station_id").fetchall()]
-    packs = {r["id"]: dict(r) for r in conn.execute("SELECT id, model_code, version, status FROM packs").fetchall()}
+    packs = {r["id"]: dict(r) for r in conn.execute("SELECT id, model_code, version, status, scene_type FROM packs").fetchall()}
     conn.close()
     now_ts = time.time()
     for s in rows:
@@ -651,6 +679,13 @@ def list_stations():
         s["online"] = online
         tp = packs.get(s["target_pack_id"])
         s["target_label"] = f"{tp['model_code']} ({tp['version']})" if tp else "未指派"
+        s["scene_type"] = tp.get("scene_type", "led_marquee") if tp else "led_marquee"
+        lkg = packs.get(s.get("lkg_pack_id"))
+        s["lkg_label"] = f"{lkg['model_code']} ({lkg['version']})" if lkg else ""
+        s["canary_total"] = int(s.get("canary_total") or 0)
+        s["canary_done"] = int(s.get("canary_done") or 0)
+        s["consec_ng"] = int(s.get("consec_ng") or 0)
+        s["overkill_alert"] = s["consec_ng"] >= 5
     return rows
 
 
@@ -667,7 +702,6 @@ def station_heartbeat(req: HeartbeatReq, request: Request):
         )
         target_pack_id = existing["target_pack_id"]
     else:
-        # Auto-assign the latest published pack if any exists
         latest = conn.execute("SELECT id FROM packs WHERE status='published' ORDER BY id DESC LIMIT 1").fetchone()
         target_pack_id = latest["id"] if latest else None
         conn.execute(
@@ -679,7 +713,7 @@ def station_heartbeat(req: HeartbeatReq, request: Request):
 
     target_pack = None
     if target_pack_id:
-        row = conn.execute("SELECT id, model_code, version, step_count, notes FROM packs WHERE id=?", (target_pack_id,)).fetchone()
+        row = conn.execute("SELECT id, model_code, version, step_count, notes, scene_type, sha256_zip FROM packs WHERE id=?", (target_pack_id,)).fetchone()
         if row:
             target_pack = dict(row)
     conn.close()
@@ -696,14 +730,49 @@ def assign_station_pack(station_id: str, req: AssignStationReq):
     st = conn.execute("SELECT * FROM stations WHERE station_id=?", (station_id,)).fetchone()
     if not st:
         conn.execute(
-            "INSERT INTO stations (station_id, station_name, target_pack_id) VALUES (?,?,?)",
+            "INSERT INTO stations (station_id, station_name, target_pack_id, consec_ng) VALUES (?,?,?,0)",
             (station_id, station_id, req.pack_id),
         )
     else:
-        conn.execute("UPDATE stations SET target_pack_id=? WHERE station_id=?", (req.pack_id, station_id))
+        prev_id = st["target_pack_id"]
+        if prev_id and prev_id != req.pack_id:
+            conn.execute(
+                "UPDATE stations SET lkg_pack_id=?, target_pack_id=?, canary_total=0, canary_done=0, consec_ng=0 WHERE station_id=?",
+                (prev_id, req.pack_id, station_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE stations SET target_pack_id=?, canary_total=0, canary_done=0, consec_ng=0 WHERE station_id=?",
+                (req.pack_id, station_id),
+            )
     conn.commit()
     conn.close()
     return {"ok": True, "station_id": station_id, "assigned": f"{p['model_code']} {p['version']}"}
+
+
+@app.post("/api/stations/{station_id}/rollback")
+def rollback_station_pack(station_id: str):
+    """One-click instant LKG rollback when a Canary release causes consecutive NG overkill."""
+    conn = db.get_conn()
+    st = conn.execute("SELECT * FROM stations WHERE station_id=?", (station_id,)).fetchone()
+    if not st:
+        conn.close()
+        raise HTTPException(404, "工位不存在")
+    lkg_id = st["lkg_pack_id"]
+    if not lkg_id:
+        conn.close()
+        raise HTTPException(400, "该工位暂无可回滚的上一稳定版本 (LKG)")
+    p = conn.execute("SELECT * FROM packs WHERE id=?", (lkg_id,)).fetchone()
+    if not p:
+        conn.close()
+        raise HTTPException(404, "上一稳定版本算法包已被清理")
+    conn.execute(
+        "UPDATE stations SET target_pack_id=?, canary_total=0, canary_done=0, consec_ng=0 WHERE station_id=?",
+        (lkg_id, station_id),
+    )
+    conn.commit()
+    conn.close()
+    return {"ok": True, "station_id": station_id, "rolled_back_to": f"{p['model_code']} {p['version']}", "pack_id": lkg_id}
 
 
 @app.get("/api/models/studio")
@@ -741,7 +810,7 @@ def list_results(limit: int = 80, overall: str = "", model_code: str = "", q: st
     conn = db.get_conn()
     sql = "SELECT * FROM results WHERE 1=1"
     args = []
-    if overall in ("PASS", "NG"):
+    if overall in ("PASS", "NG", "ENV_WARN"):
         sql += " AND overall=?"
         args.append(overall)
     if model_code:
@@ -767,6 +836,18 @@ def list_results(limit: int = 80, overall: str = "", model_code: str = "", q: st
 
 @app.post("/api/results/report")
 def report_result(req: ReportResultReq):
+    created_at = (req.reported_at or "").strip() or db.now_str()
+    conn = db.get_conn()
+    # Idempotency check for Edge Outbox reconnect replay
+    if req.reported_at:
+        dup = conn.execute(
+            "SELECT id FROM results WHERE station_id=? AND sn=? AND created_at=?",
+            (req.station_id, req.sn, created_at),
+        ).fetchone()
+        if dup:
+            conn.close()
+            return {"ok": True, "result_id": dup["id"], "deduplicated": True}
+
     ts = int(time.time() * 1000)
     img_rel = ""
     if req.overview_jpg_b64:
@@ -781,10 +862,9 @@ def report_result(req: ReportResultReq):
             f.write(base64.b64decode(card["jpg_b64"]))
         saved_cards.append({"step": card["step"], "reason": card["reason"], "image_rel": c_rel})
 
-    conn = db.get_conn()
     cur = conn.execute(
-        """INSERT INTO results (station_id, sn, model_code, pack_version, overall, ng_count, checked_steps, defects_json, ecc, angle_deg, total_ms, image_rel, ng_cards_json, created_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        """INSERT INTO results (station_id, sn, model_code, pack_version, overall, ng_count, checked_steps, defects_json, ecc, angle_deg, total_ms, image_rel, ng_cards_json, scene_type, metrics_json, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             req.station_id,
             req.sn,
@@ -799,10 +879,32 @@ def report_result(req: ReportResultReq):
             req.total_ms,
             img_rel,
             json.dumps(saved_cards, ensure_ascii=False),
-            db.now_str(),
+            req.scene_type or "led_marquee",
+            json.dumps(req.metrics or {}, ensure_ascii=False),
+            created_at,
         ),
     )
     rid = cur.lastrowid
+
+    # Update Canary progress & consecutive-NG overkill counter (ENV_WARN never triggers overkill!)
+    st = conn.execute("SELECT canary_total, canary_done, consec_ng FROM stations WHERE station_id=?", (req.station_id,)).fetchone()
+    if st:
+        ct = int(st["canary_total"] or 0)
+        cd = int(st["canary_done"] or 0)
+        cng = int(st["consec_ng"] or 0)
+        if req.overall == "PASS":
+            cng = 0
+            if ct > 0 and cd < ct:
+                cd += 1
+        elif req.overall == "NG":
+            cng += 1
+            if ct > 0 and cd < ct:
+                cd += 1
+        conn.execute(
+            "UPDATE stations SET canary_done=?, consec_ng=? WHERE station_id=?",
+            (cd, cng, req.station_id),
+        )
+
     conn.commit()
     conn.close()
     return {"ok": True, "result_id": rid}
@@ -1816,6 +1918,7 @@ class RetestProposalReq(BaseModel):
 class ApproveProposalReq(BaseModel):
     push_station_id: str = "STATION-01"
     save_memory: bool = True
+    canary_total: int = 20
 
 
 class CreateMemoryReq(BaseModel):
@@ -1823,6 +1926,384 @@ class CreateMemoryReq(BaseModel):
     title: str
     content: str
     category: str = "manual_rule"
+    scene_type: str = "all"
+
+
+class ClarifyProposalReq(BaseModel):
+    scene_type: str
+
+
+class UpdateAnnotationsReq(BaseModel):
+    boxes: list
+
+
+class VlmAnnotateReq(BaseModel):
+    proposal_id: Optional[int] = None
+    media_path: str = ""
+    scene_type: str = "terminal_wiring"
+    intent: str = ""
+    use_vlm: bool = True
+
+
+@app.get("/api/scenes")
+def api_list_scenes():
+    return list_scenes()
+
+
+@app.get("/api/system/health")
+def api_system_health():
+    health = storage_gc.get_disk_health()
+    conn = db.get_conn()
+    pending_props = conn.execute("SELECT COUNT(*) FROM ai_proposals WHERE status IN ('pending','needs_clarify','planning','need_training_data')").fetchone()[0]
+    alert_stations = conn.execute("SELECT COUNT(*) FROM stations WHERE consec_ng >= 5").fetchone()[0]
+    conn.close()
+    health["pending_proposals"] = pending_props
+    health["overkill_alert_stations"] = alert_stations
+    return health
+
+
+@app.post("/api/system/gc")
+def api_run_storage_gc():
+    return storage_gc.run_storage_gc()
+
+
+@app.post("/api/intake/check_media")
+async def api_intake_check_media(file: UploadFile = File(...)):
+    """Instant (<0.5s) S0 deterministic media quality check before planning."""
+    tmp_name = f"CHK_{int(time.time() * 1000)}_{os.path.basename(file.filename)}"
+    tmp_path = os.path.join(db.STORAGE_DIR, "keyframes", tmp_name)
+    with open(tmp_path, "wb") as f:
+        shutil.copyfileobj(file.file, f)
+    try:
+        res = await asyncio.to_thread(solution_router.check_media_intake, tmp_path)
+    finally:
+        try:
+            os.remove(tmp_path)
+        except Exception:
+            pass
+    return res
+
+
+@app.post("/api/intake/submit")
+async def api_intake_submit(
+    model_code: str = Form(""),
+    intent: str = Form(""),
+    forced_scene: str = Form(""),
+    trigger_source: str = Form("hub_intake"),
+    desktop_filename: str = Form(""),
+    use_vlm: bool = Form(True),
+    sync_run: bool = Form(False),
+    file: Optional[UploadFile] = File(None),
+):
+    """Unified Intent-to-Pack entry point (video or static photo from 8089 Edge or 8088 Hub)."""
+    code = (model_code or f"NEW-{int(time.time()) % 10000}").strip().upper()
+    dst = ""
+    if file and file.filename:
+        safe_name = f"INTAKE_{code}_{int(time.time())}_{os.path.basename(file.filename)}"
+        dst = os.path.join(db.STORAGE_DIR, "videos", safe_name)
+        with open(dst, "wb") as f:
+            shutil.copyfileobj(file.file, f)
+    elif desktop_filename:
+        src = os.path.join(DESKTOP_DIR, os.path.basename(desktop_filename))
+        if not os.path.isfile(src):
+            raise HTTPException(404, f"桌面找不到素材文件: {desktop_filename}")
+        safe_name = f"INTAKE_{code}_{int(time.time())}_{os.path.basename(desktop_filename)}"
+        dst = os.path.join(db.STORAGE_DIR, "videos", safe_name)
+        shutil.copy2(src, dst)
+    else:
+        raise HTTPException(400, "请上传样板视频/照片或选择桌面素材")
+
+    res = await asyncio.to_thread(
+        solution_router.submit_intake,
+        model_code=code,
+        media_path=dst,
+        intent=intent,
+        forced_scene=forced_scene.strip(),
+        trigger_source=trigger_source,
+        use_vlm=use_vlm,
+        sync_run=sync_run,
+    )
+    return res
+
+
+@app.post("/api/proposals/{proposal_id}/clarify")
+async def api_clarify_proposal(proposal_id: int, req: ClarifyProposalReq):
+    try:
+        return await asyncio.to_thread(solution_router.resolve_clarification, proposal_id, req.scene_type.strip(), False)
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/proposals/{proposal_id}/override_route")
+async def api_override_proposal_route(proposal_id: int, req: ClarifyProposalReq):
+    """Switch scene route (e.g. surface_defect <-> terminal_wiring) and re-run S2->S4."""
+    try:
+        return await asyncio.to_thread(solution_router.resolve_clarification, proposal_id, req.scene_type.strip(), False)
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/proposals/{proposal_id}/annotations")
+async def api_update_proposal_annotations(proposal_id: int, req: UpdateAnnotationsReq):
+    try:
+        return await asyncio.to_thread(solution_router.update_proposal_annotations_and_reverify, proposal_id, req.boxes)
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/proposals/{proposal_id}/steps_preview")
+def api_proposal_steps_preview(proposal_id: int):
+    """Serve key-step thumbnails for a led_marquee proposal (from draft_zip_path or base_pack_id)."""
+    import cv2
+    import numpy as np
+
+    prop = agent_runner.get_proposal(proposal_id)
+    if not prop:
+        raise HTTPException(404, "提案不存在")
+    zp = prop.get("draft_zip_path") or ""
+    if (not zp or not os.path.isfile(zp)) and prop.get("base_pack_id"):
+        conn = db.get_conn()
+        pr = conn.execute("SELECT zip_path FROM packs WHERE id=?", (prop["base_pack_id"],)).fetchone()
+        conn.close()
+        zp = pr["zip_path"] if pr else ""
+    if not zp or not os.path.isfile(zp):
+        return {"proposal_id": proposal_id, "total_steps": 0, "steps": []}
+
+    loaded = pm.load_algorithm_pack_zip(zp)
+    if loaded["manifest"].get("scene_type", "led_marquee") != "led_marquee" or loaded.get("vfull") is None:
+        return {"proposal_id": proposal_id, "total_steps": 0, "steps": []}
+
+    vfull = loaded["vfull"]
+    steps = loaded["steps"]
+    lit_th = int(loaded["params"].get("lit_thresh", 38))
+    vfull_lit = max(1, int((vfull.max(axis=2) > lit_th).sum()))
+    dim_bg = (vfull.astype(np.float32) * 0.20).astype(np.uint8)
+    n = len(steps)
+    key_stride = max(1, n // 8)
+    out_steps = []
+    for i, st in enumerate(steps):
+        vis = np.clip(dim_bg.astype(np.float32) + st["img"].astype(np.float32) * 1.45, 0, 255).astype(np.uint8)
+        x1, y1, x2, y2 = st["bbox"]
+        cv2.rectangle(vis, (max(0, x1 - 3), max(0, y1 - 3)), (x2 + 3, y2 + 3), (40, 235, 90), 2)
+        h, w = vis.shape[:2]
+        tw = 300
+        th = max(1, int(h * tw / max(1, w)))
+        thumb = cv2.resize(vis, (tw, th), interpolation=cv2.INTER_AREA)
+        _, buf = cv2.imencode(".jpg", thumb, [cv2.IMWRITE_JPEG_QUALITY, 76])
+        is_full = (st["area"] / float(vfull_lit)) >= 0.45
+        is_key = (i == 0) or (i == n - 1) or is_full or (i % key_stride == 0)
+        out_steps.append({
+            "step_no": i + 1,
+            "area": int(st["area"]),
+            "dur_s": round(float(st.get("dur_s", 0.0)), 2),
+            "is_full_on": is_full,
+            "is_key": is_key,
+            "thumb_b64": base64.b64encode(buf.tobytes()).decode("ascii"),
+            "full_url": f"/api/proposals/{proposal_id}/step_image/{i + 1}",
+        })
+    return {"proposal_id": proposal_id, "total_steps": n, "steps": out_steps}
+
+
+@app.get("/api/proposals/{proposal_id}/step_image/{step_no}")
+def api_proposal_step_image(proposal_id: int, step_no: int):
+    import cv2
+    import numpy as np
+
+    prop = agent_runner.get_proposal(proposal_id)
+    if not prop:
+        raise HTTPException(404, "提案不存在")
+    zp = prop.get("draft_zip_path") or ""
+    if (not zp or not os.path.isfile(zp)) and prop.get("base_pack_id"):
+        conn = db.get_conn()
+        pr = conn.execute("SELECT zip_path FROM packs WHERE id=?", (prop["base_pack_id"],)).fetchone()
+        conn.close()
+        zp = pr["zip_path"] if pr else ""
+    if not zp or not os.path.isfile(zp):
+        raise HTTPException(404, "算法包文件不存在")
+    loaded = pm.load_algorithm_pack_zip(zp)
+    steps = loaded.get("steps") or []
+    idx = step_no - 1
+    if idx < 0 or idx >= len(steps):
+        raise HTTPException(404, "步骤不存在")
+    vfull = loaded["vfull"]
+    st = steps[idx]
+    dim_bg = (vfull.astype(np.float32) * 0.24).astype(np.uint8)
+    vis = np.clip(dim_bg.astype(np.float32) + st["img"].astype(np.float32) * 1.45, 0, 255).astype(np.uint8)
+    h, w = vis.shape[:2]
+    scale = 920.0 / max(1, w)
+    vis_hi = cv2.resize(vis, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_CUBIC)
+    x1, y1, x2, y2 = [int(v * scale) for v in st["bbox"]]
+    cv2.rectangle(vis_hi, (max(0, x1 - 4), max(0, y1 - 4)), (x2 + 4, y2 + 4), (40, 235, 90), 2)
+    _, buf = cv2.imencode(".jpg", vis_hi, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    return Response(content=buf.tobytes(), media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/vlm/annotate")
+async def api_vlm_annotate(req: VlmAnnotateReq):
+    media_path = req.media_path
+    scene_type = req.scene_type
+    intent = req.intent
+    if req.proposal_id:
+        prop = agent_runner.get_proposal(req.proposal_id)
+        if not prop:
+            raise HTTPException(404, "提案不存在")
+        media_path = media_path or prop.get("media_path", "")
+        scene_type = scene_type or prop.get("scene_type", "terminal_wiring")
+        intent = intent or prop.get("input_intent", "")
+    if not media_path or not os.path.isfile(media_path):
+        raise HTTPException(400, "找不到可供标注的素材图像")
+    res = await asyncio.to_thread(vlm_annotator.pre_annotate_image, media_path, scene_type, intent, req.use_vlm)
+    return res
+
+
+@app.get("/api/annotations/{model_code}/export")
+def api_export_annotations(model_code: str, fmt: str = "yolo"):
+    import io, zipfile
+    code = model_code.strip().upper()
+    out = vlm_annotator.export_model_annotations(code, fmt=fmt)
+    if fmt == "coco":
+        raw = json.dumps(out["data"], ensure_ascii=False, indent=2).encode("utf-8")
+        return Response(
+            content=raw,
+            media_type="application/json",
+            headers={"Content-Disposition": f'attachment; filename="{code}_coco.json"'},
+        )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("classes.txt", "\n".join(out.get("classes", [])))
+        for fn, txt in (out.get("files") or {}).items():
+            zf.writestr(f"labels/{fn}", txt)
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{code}_yolo.zip"'},
+    )
+
+
+@app.post("/api/packs/import_onnx")
+async def api_import_onnx_pack(
+    model_code: str = Form(...),
+    onnx_protocol: str = Form("yolo_det"),
+    conf_thresh: float = Form(0.45),
+    labels: str = Form("scratch,stain,missing_part"),
+    notes: str = Form("ONNX 深度学习模型包"),
+    push_station_id: str = Form("NONE"),
+    onnx_file: UploadFile = File(...),
+    ref_file: Optional[UploadFile] = File(None),
+):
+    """Import an external .onnx model, inspect tensors + Dry-Run + SHA256, package as v2 surface_defect .zip!"""
+    import cv2
+    import numpy as np
+
+    code = model_code.strip().upper()
+    if not code:
+        raise HTTPException(400, "请填写料号编码")
+    onnx_bytes = await onnx_file.read()
+    if len(onnx_bytes) < 16:
+        raise HTTPException(400, "ONNX 文件为空或损坏")
+    meta = inspect_onnx_bytes(onnx_bytes)
+    if not meta.get("ok"):
+        raise HTTPException(400, f"ONNX 模型校验失败: {meta.get('error', '未知错误')}")
+
+    # Optional reference image (or clean synthetic dark canvas so pack preview & Dry-Run work)
+    ref_bgr = None
+    if ref_file and ref_file.filename:
+        raw = await ref_file.read()
+        ref_bgr = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+    if ref_bgr is None:
+        ref_bgr = np.full((420, 640, 3), 24, dtype=np.uint8)
+        cv2.putText(ref_bgr, f"ONNX: {code} ({onnx_protocol})", (32, 210), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (220, 230, 245), 2, cv2.LINE_AA)
+
+    label_list = [x.strip() for x in labels.split(",") if x.strip()] or ["defect"]
+    onnx_meta = {
+        "protocol": onnx_protocol or meta.get("protocol", "classifier"),
+        "input_name": meta["input_name"],
+        "input_shape": meta["input_shape"],
+        "input_h": meta["input_hw"][0],
+        "input_w": meta["input_hw"][1],
+        "layout": meta["layout"],
+        "channels": meta["channels"],
+        "outputs": meta["outputs"],
+        "dry_run_ms": meta["dry_run_ms"],
+        "class_names": label_list,
+    }
+    params = {
+        "scene_type": "surface_defect",
+        "mode": "onnx",
+        "onnx_protocol": onnx_protocol,
+        "conf_thresh": float(conf_thresh),
+        "diff_thresh": 34,
+        "min_defect_area": 65,
+        "labels": label_list,
+    }
+    tmpl_data = {
+        "scene_type": "surface_defect",
+        "input_mode": "single_frame",
+        "params": params,
+        "ref_bgr": ref_bgr,
+        "roi_zones": [],
+        "onnx_bytes": onnx_bytes,
+        "onnx_meta": onnx_meta,
+        "preview_bgr": ref_bgr,
+    }
+
+    conn = db.get_conn()
+    version = _next_version(conn, code)
+    conn.close()
+
+    zip_name = f"PKG_{code}_{version}_{int(time.time())}.zip"
+    zip_path = os.path.join(db.STORAGE_DIR, "packs", zip_name)
+    manifest = pm.build_algorithm_pack_zip(code, version, tmpl_data, zip_path, notes=notes)
+    try:
+        pm.load_algorithm_pack_zip(zip_path, verify_dry_run=True)
+    except Exception as e:
+        try:
+            os.remove(zip_path)
+        except Exception:
+            pass
+        raise HTTPException(400, f"ONNX 打包干跑测试 (Dry-Run) 失败: {e}")
+
+    sha256_zip = pm.compute_file_sha256(zip_path)
+    prev_rel = f"previews/PREV_{code}_{version}_{int(time.time())}.png"
+    cv2.imwrite(os.path.join(db.STORAGE_DIR, prev_rel), ref_bgr)
+
+    conn = db.get_conn()
+    conn.execute(
+        "INSERT OR IGNORE INTO models (model_code, model_name, customer, description, scene_type, created_at) VALUES (?,?,?,?,?,?)",
+        (code, code, "", notes, "surface_defect", db.now_str()),
+    )
+    conn.execute("UPDATE models SET scene_type='surface_defect' WHERE model_code=?", (code,))
+    conn.execute("UPDATE packs SET status='archived' WHERE model_code=? AND status='published'", (code,))
+    cur = conn.execute(
+        """INSERT INTO packs (model_code, version, zip_path, preview_path, step_count, lit_thresh, fps, is_nondark, status, source, notes, scene_type, sha256_zip, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (code, version, zip_path, prev_rel, 1, 0, 0.0, 0, "published", "onnx_import", notes, "surface_defect", sha256_zip, db.now_str()),
+    )
+    pack_id = cur.lastrowid
+    pushed = agent_runner._assign_station_with_canary(conn, pack_id, push_station_id, canary_total=20)
+    conn.commit()
+    conn.close()
+    return {
+        "ok": True,
+        "pack_id": pack_id,
+        "model_code": code,
+        "version": version,
+        "scene_type": "surface_defect",
+        "sha256_zip": sha256_zip,
+        "onnx_meta": onnx_meta,
+        "pushed_to": ", ".join(pushed) if pushed else "仅存库",
+    }
+
+
+@app.get("/api/training_jobs")
+def api_list_training_jobs(model_code: str = ""):
+    conn = db.get_conn()
+    if model_code:
+        rows = conn.execute("SELECT * FROM training_jobs WHERE model_code=? ORDER BY id DESC", (model_code.strip().upper(),)).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM training_jobs ORDER BY id DESC LIMIT 30").fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
 
 
 @app.get("/api/proposals")
@@ -1849,7 +2330,7 @@ def api_retest_proposal(proposal_id: int, req: RetestProposalReq):
 @app.post("/api/proposals/{proposal_id}/approve")
 def api_approve_proposal(proposal_id: int, req: ApproveProposalReq):
     try:
-        return agent_runner.approve_proposal(proposal_id, req.push_station_id, req.save_memory)
+        return agent_runner.approve_proposal(proposal_id, req.push_station_id, req.save_memory, canary_total=req.canary_total)
     except Exception as e:
         raise HTTPException(400, str(e))
 
@@ -1870,7 +2351,7 @@ def api_list_memory(model_code: str = ""):
 
 @app.post("/api/memory")
 def api_add_memory(req: CreateMemoryReq):
-    return agent_runner.add_factory_memory(req.scope, req.title, req.content, req.category)
+    return agent_runner.add_factory_memory(req.scope, req.title, req.content, req.category, scene_type=req.scene_type)
 
 
 @app.delete("/api/memory/{mem_id}")

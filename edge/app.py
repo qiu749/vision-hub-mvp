@@ -3,6 +3,7 @@ import time
 import json
 import base64
 import shutil
+import sqlite3
 import asyncio
 import threading
 import datetime
@@ -10,13 +11,14 @@ from urllib.parse import quote
 import cv2
 import numpy as np
 import requests
-from fastapi import FastAPI, UploadFile, File, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, StreamingResponse, FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from core import pack_manager as pm
-from core.realtime_inspector import RealtimeInspectionSession
+from core.scenes import get_scene
+from core.runtime.quality_gate import check_media_intake, compute_frame_motion
 
 # Low-latency TCP RTSP transport for Hikvision industrial / IP cameras
 os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp|stimeout;5000000|rw_timeout;5000000")
@@ -48,17 +50,20 @@ class StationState:
         self.loaded_pack_id = None
         self.loaded_pack = None
         self.loaded_zip_path = ""
+        self.lkg_pack_id = None
+        self.lkg_zip_path = ""
+        self.infer_error_streak = 0
         self.last_sync_msg = "初始化中"
         self.total_run = 0
         self.pass_run = 0
-        self.last_run_info = None  # Stores latest run metadata + source video path for FP pushback
-        self.last_captured_video = None  # Stores latest captured sample video from Hikvision/camera
+        self.last_run_info = None
+        self.last_captured_video = None
         self.hik_cfg = {
             "ip": default_ip,
             "port": 554,
             "username": "admin",
             "password": "",
-            "channel": "101",  # 101=主码流, 102=子码流
+            "channel": "101",
             "stream_url": f"rtsp://admin:12345@{default_ip}:554/Streaming/Channels/101",
         }
 
@@ -67,8 +72,134 @@ STATIONS: dict[str, StationState] = {
     "STATION-01": StationState("STATION-01", "产线1号工位", "192.168.1.64"),
     "STATION-02": StationState("STATION-02", "产线2号工位", "192.168.1.65"),
 }
-LOCAL_RECORDS: list[dict] = []  # Recent inspection records on this edge PC (offline-safe audit log)
+LOCAL_RECORDS: list[dict] = []
 RECORDS_LOCK = threading.Lock()
+OUTBOX_DB = os.path.join(CACHE_DIR, "edge_outbox.db")
+OUTBOX_LOCK = threading.Lock()
+
+
+def _init_outbox():
+    with OUTBOX_LOCK:
+        conn = sqlite3.connect(OUTBOX_DB, timeout=5.0)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS outbox (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                payload_json TEXT NOT NULL,
+                attempts INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL
+            )"""
+        )
+        conn.commit()
+        conn.close()
+
+
+def _enqueue_outbox(payload: dict):
+    with OUTBOX_LOCK:
+        conn = sqlite3.connect(OUTBOX_DB, timeout=5.0)
+        conn.execute(
+            "INSERT INTO outbox (payload_json, attempts, created_at) VALUES (?,0,?)",
+            (json.dumps(payload, ensure_ascii=False), datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        )
+        conn.commit()
+        conn.close()
+
+
+def _count_outbox_pending() -> int:
+    try:
+        with OUTBOX_LOCK:
+            conn = sqlite3.connect(OUTBOX_DB, timeout=3.0)
+            cnt = conn.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
+            conn.close()
+            return int(cnt)
+    except Exception:
+        return 0
+
+
+def outbox_sync_loop():
+    """Exponential backoff background sync worker for offline-queued inspection results."""
+    backoff = 2.0
+    while True:
+        try:
+            with OUTBOX_LOCK:
+                conn = sqlite3.connect(OUTBOX_DB, timeout=5.0)
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute("SELECT id, payload_json, attempts FROM outbox ORDER BY id ASC LIMIT 8").fetchall()
+                conn.close()
+            if not rows:
+                backoff = 2.0
+                time.sleep(3.0)
+                continue
+            synced_any = False
+            for r in rows:
+                payload = json.loads(r["payload_json"])
+                resp = requests.post(f"{HUB_URL}/api/results/report", json=payload, timeout=5)
+                if resp.ok:
+                    with OUTBOX_LOCK:
+                        conn = sqlite3.connect(OUTBOX_DB, timeout=5.0)
+                        conn.execute("DELETE FROM outbox WHERE id=?", (r["id"],))
+                        conn.commit()
+                        conn.close()
+                    synced_any = True
+                else:
+                    raise RuntimeError(f"HTTP {resp.status_code}")
+            if synced_any:
+                backoff = 2.0
+        except Exception:
+            backoff = min(30.0, backoff * 2.0)
+        time.sleep(backoff)
+
+
+def _persist_station_lkg(st: StationState, pack_id: int, zip_path: str):
+    try:
+        meta_p = os.path.join(CACHE_DIR, f"lkg_{st.station_id}.json")
+        with open(meta_p, "w", encoding="utf-8") as f:
+            json.dump({"pack_id": pack_id, "zip_path": zip_path}, f)
+    except Exception:
+        pass
+
+
+def _restore_station_lkg_on_boot():
+    for st in STATIONS.values():
+        meta_p = os.path.join(CACHE_DIR, f"lkg_{st.station_id}.json")
+        if os.path.isfile(meta_p):
+            try:
+                info = json.load(open(meta_p, "r", encoding="utf-8"))
+                zp = info.get("zip_path", "")
+                if zp and os.path.isfile(zp):
+                    loaded = pm.load_algorithm_pack_zip(zp, verify_dry_run=True)
+                    with st.lock:
+                        st.loaded_pack_id = info.get("pack_id")
+                        st.loaded_pack = loaded
+                        st.loaded_zip_path = zp
+                        st.lkg_pack_id = st.loaded_pack_id
+                        st.lkg_zip_path = zp
+                        m = loaded["manifest"]
+                        st.last_sync_msg = f"本地缓存自启 {m['model_code']} {m['version']}"
+            except Exception:
+                pass
+
+
+def _rollback_station_to_lkg(st: StationState, reason: str) -> bool:
+    """Automatic LKG rollback when new pack fails Dry-Run or hits 3 consecutive inference crashes."""
+    with st.lock:
+        lkg_zip = st.lkg_zip_path
+        lkg_id = st.lkg_pack_id
+    if not lkg_zip or not os.path.isfile(lkg_zip):
+        return False
+    try:
+        loaded = pm.load_algorithm_pack_zip(lkg_zip)
+        with st.lock:
+            st.loaded_pack_id = lkg_id
+            st.loaded_pack = loaded
+            st.loaded_zip_path = lkg_zip
+            st.infer_error_streak = 0
+            m = loaded["manifest"]
+            st.last_sync_msg = f"[自动回滚 LKG] {reason} -> 已切回 {m['model_code']} {m['version']}"
+        print(f"[EDGE:{st.station_id}] Auto-rolled back to LKG #{lkg_id}: {reason}")
+        return True
+    except Exception:
+        return False
 
 
 def get_station(station_id: str) -> StationState:
@@ -87,20 +218,41 @@ def build_hik_rtsp_url(ip: str, port: int, username: str, password: str, channel
 
 
 def hot_load_pack_from_hub(st: StationState, pack_id: int):
+    """Atomic SHA256 + synthetic Dry-Run verified hot-load with automatic LKG preservation."""
     url = f"{HUB_URL}/api/packs/{pack_id}/download"
     r = requests.get(url, timeout=15)
     r.raise_for_status()
+    expected_sha = (r.headers.get("X-Pack-Sha256") or "").strip().lower()
+    tmp_dst = os.path.join(CACHE_DIR, f"pack_{pack_id}_{int(time.time()*1000)}.tmp.zip")
     dst = os.path.join(CACHE_DIR, f"pack_{pack_id}.zip")
-    with open(dst, "wb") as f:
+    with open(tmp_dst, "wb") as f:
         f.write(r.content)
-    loaded = pm.load_algorithm_pack_zip(dst)
+    try:
+        if expected_sha:
+            actual_sha = pm.compute_file_sha256(tmp_dst).lower()
+            if actual_sha != expected_sha:
+                raise ValueError(f"SHA256 校验不匹配 ({actual_sha[:10]} != {expected_sha[:10]})")
+        loaded = pm.load_algorithm_pack_zip(tmp_dst, verify_dry_run=True)
+        os.replace(tmp_dst, dst)
+    except Exception:
+        try:
+            os.remove(tmp_dst)
+        except Exception:
+            pass
+        raise
+
     with st.lock:
+        if st.loaded_pack_id and st.loaded_pack_id != pack_id and st.loaded_zip_path and os.path.isfile(st.loaded_zip_path):
+            st.lkg_pack_id = st.loaded_pack_id
+            st.lkg_zip_path = st.loaded_zip_path
         st.loaded_pack_id = pack_id
         st.loaded_pack = loaded
         st.loaded_zip_path = dst
+        st.infer_error_streak = 0
         m = loaded["manifest"]
-        st.last_sync_msg = f"[{datetime.datetime.now().strftime('%H:%M:%S')}] 已热加载 {m['model_code']} {m['version']}"
-    print(f"[EDGE:{st.station_id}] Hot-loaded pack #{pack_id}: {loaded['manifest']['model_code']} {loaded['manifest']['version']}")
+        st.last_sync_msg = f"[{datetime.datetime.now().strftime('%H:%M:%S')}] SHA256+干跑通过 · 已加载 {m['model_code']} {m['version']}"
+    _persist_station_lkg(st, pack_id, dst)
+    print(f"[EDGE:{st.station_id}] Hot-loaded pack #{pack_id} ({loaded['manifest'].get('scene_type','led_marquee')}): {loaded['manifest']['model_code']} {loaded['manifest']['version']}")
 
 
 def heartbeat_loop():
@@ -119,7 +271,7 @@ def heartbeat_loop():
                         "loaded_pack_id": lid,
                         "loaded_model": lmod,
                         "loaded_version": lver,
-                        "mode": "dual-hikvision-realtime",
+                        "mode": "dual-multi-scene",
                     },
                     timeout=3,
                 )
@@ -131,7 +283,7 @@ def heartbeat_loop():
                         try:
                             hot_load_pack_from_hub(st, tp["id"])
                         except Exception as e:
-                            st.last_sync_msg = f"拉取算法包 #{tp['id']} 失败: {e}"
+                            st.last_sync_msg = f"包 #{tp['id']} 校验拦截(保留旧版): {e}"
                 else:
                     st.hub_online = False
             except Exception:
@@ -141,8 +293,10 @@ def heartbeat_loop():
 
 @app.on_event("startup")
 def start_bg_sync():
-    t = threading.Thread(target=heartbeat_loop, daemon=True)
-    t.start()
+    _init_outbox()
+    _restore_station_lkg_on_boot()
+    threading.Thread(target=heartbeat_loop, daemon=True, name="edge-heartbeat").start()
+    threading.Thread(target=outbox_sync_loop, daemon=True, name="edge-outbox-sync").start()
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -165,6 +319,9 @@ def _serialize_station(st: StationState) -> dict:
             "station_name": st.station_name,
             "hub_online": st.hub_online,
             "loaded_pack_id": st.loaded_pack_id,
+            "lkg_pack_id": st.lkg_pack_id,
+            "scene_type": (manifest.get("scene_type", "led_marquee") if manifest else "led_marquee"),
+            "input_mode": (manifest.get("input_mode", "video_stream") if manifest else "video_stream"),
             "manifest": manifest,
             "preview_b64": preview_b64,
             "last_sync_msg": st.last_sync_msg,
@@ -181,9 +338,9 @@ def get_status():
     return {
         "hub_url": HUB_URL,
         "hub_online": any(s["hub_online"] for s in st_dict.values()),
+        "outbox_pending": _count_outbox_pending(),
         "station_ids": STATION_IDS,
         "stations": st_dict,
-        # Backward compatibility fields
         "station_id": s1["station_id"],
         "manifest": s1["manifest"],
         "total_run": sum(s["total_run"] for s in st_dict.values()),
@@ -470,18 +627,21 @@ def get_local_records(station_id: str = "", overall: str = ""):
 
 @app.get("/api/captured_list")
 def list_captured_videos():
-    """List sample .mp4 videos captured locally on this Edge machine."""
+    """List sample videos (.mp4) and static photos (.png/.jpg) captured locally on this Edge machine."""
     out = []
     for fn in sorted(os.listdir(CACHE_DIR), reverse=True):
-        if fn.startswith("CAP_") and fn.endswith(".mp4"):
+        low = fn.lower()
+        if fn.startswith("CAP_") and low.endswith((".mp4", ".png", ".jpg", ".jpeg")):
             fp = os.path.join(CACHE_DIR, fn)
             sz = round(os.path.getsize(fp) / (1024 * 1024), 2)
             mtime = datetime.datetime.fromtimestamp(os.path.getmtime(fp)).strftime("%m-%d %H:%M:%S")
             parts = fn.split("_")
             sid = parts[1] if len(parts) >= 2 else "STATION-01"
+            kind = "image" if low.endswith((".png", ".jpg", ".jpeg")) else "video"
             out.append({
                 "filename": fn,
                 "station_id": sid,
+                "media_kind": kind,
                 "size_mb": sz,
                 "created_at": mtime,
                 "download_url": f"/api/captured/{fn}",
@@ -493,8 +653,173 @@ def list_captured_videos():
 def download_captured_video(filename: str):
     fp = os.path.join(CACHE_DIR, os.path.basename(filename))
     if not os.path.isfile(fp):
-        raise HTTPException(404, "找不到已采集的视频文件")
-    return FileResponse(fp, media_type="video/mp4", filename=os.path.basename(filename))
+        raise HTTPException(404, "找不到已采集的素材文件")
+    low = filename.lower()
+    mt = "image/png" if low.endswith(".png") else ("image/jpeg" if low.endswith((".jpg", ".jpeg")) else "video/mp4")
+    return FileResponse(fp, media_type=mt, filename=os.path.basename(filename))
+
+
+class CaptureSnapshotReq(BaseModel):
+    station_id: str = "STATION-01"
+    stream_url: str = ""
+
+
+class SubmitIntakeReq(BaseModel):
+    station_id: str = "STATION-01"
+    model_code: str = ""
+    filename: str
+    intent: str = ""
+    forced_scene: str = ""
+
+
+@app.post("/api/capture_snapshot")
+async def capture_static_snapshot(req: CaptureSnapshotReq):
+    """Grab a single crisp PNG snapshot from Hikvision stream + run instant 0.5s S0 quality check."""
+    st = get_station(req.station_id)
+    url = (req.stream_url or st.hik_cfg.get("stream_url") or "").strip()
+    if not url:
+        raise HTTPException(400, "请先填写相机流地址或点击模拟海康流")
+    reader = NetworkStreamReader(url)
+    frm, err = await asyncio.to_thread(reader.open, 5.0)
+    reader.release()
+    if err or frm is None:
+        raise HTTPException(400, err or "抓拍失败")
+    fname = f"CAP_{st.station_id}_{datetime.datetime.now().strftime('%H%M%S')}.png"
+    fpath = os.path.join(CACHE_DIR, fname)
+    cv2.imwrite(fpath, frm)
+    s0 = await asyncio.to_thread(check_media_intake, fpath)
+    _, buf = cv2.imencode(".jpg", frm, [cv2.IMWRITE_JPEG_QUALITY, 80])
+    return {
+        "ok": True,
+        "filename": fname,
+        "media_kind": "image",
+        "s0": s0,
+        "snapshot_b64": base64.b64encode(buf.tobytes()).decode("ascii"),
+        "download_url": f"/api/captured/{fname}",
+    }
+
+
+@app.post("/api/upload_captured_sample")
+async def upload_captured_sample(station_id: str = Form("STATION-01"), file: UploadFile = File(...)):
+    """Upload a local photo/video into Edge captured list + run instant 0.5s S0 check (for Moment 1 demos)."""
+    st = get_station(station_id)
+    ext = os.path.splitext(file.filename or "")[1].lower() or ".png"
+    fname = f"CAP_{st.station_id}_{datetime.datetime.now().strftime('%H%M%S')}{ext}"
+    fpath = os.path.join(CACHE_DIR, fname)
+    with open(fpath, "wb") as f:
+        shutil.copyfileobj(file.file, f)
+    s0 = await asyncio.to_thread(check_media_intake, fpath)
+    return {"ok": True, "filename": fname, "s0": s0, "download_url": f"/api/captured/{fname}"}
+
+
+@app.post("/api/captured/quality_check")
+async def quality_check_captured(filename: str = Form(...)):
+    fp = os.path.join(CACHE_DIR, os.path.basename(filename))
+    if not os.path.isfile(fp):
+        raise HTTPException(404, "素材文件不存在")
+    return await asyncio.to_thread(check_media_intake, fp)
+
+
+@app.post("/api/captured/submit_intake")
+def submit_captured_to_ai_router(req: SubmitIntakeReq):
+    """Moment 1: Non-blocking push of captured video/photo + natural language intent to Hub 8088 AI Router."""
+    st = get_station(req.station_id)
+    fpath = os.path.join(CACHE_DIR, os.path.basename(req.filename))
+    if not os.path.isfile(fpath):
+        raise HTTPException(404, "找不到已采集的素材文件")
+    code = (req.model_code or f"NEW-{datetime.datetime.now().strftime('%H%M')}").strip().upper()
+    try:
+        with open(fpath, "rb") as f:
+            resp = requests.post(
+                f"{HUB_URL}/api/intake/submit",
+                data={
+                    "model_code": code,
+                    "intent": req.intent.strip(),
+                    "forced_scene": req.forced_scene.strip(),
+                    "trigger_source": f"edge:{st.station_id}",
+                    "use_vlm": "true",
+                },
+                files={"file": (os.path.basename(fpath), f, "application/octet-stream")},
+                timeout=20,
+            )
+        if not resp.ok:
+            raise HTTPException(resp.status_code, f"提交中枢失败: {resp.text}")
+        data = resp.json()
+        if not data.get("ok"):
+            return data
+        pid = data.get("proposal_id")
+        sid = data.get("session_id", "")
+        data["hub_proposal_url"] = f"http://localhost:8088/?view=agent&proposal_id={pid}&session_id={quote(sid)}"
+        return data
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(502, f"提交中枢 AI 规划失败: {e}")
+
+
+@app.get("/api/proposal_status/{proposal_id}")
+def proxy_proposal_status(proposal_id: int):
+    try:
+        r = requests.get(f"{HUB_URL}/api/proposals/{proposal_id}", timeout=4)
+        if not r.ok:
+            return {"ok": False, "status": "unknown"}
+        p = r.json()
+        return {
+            "ok": True,
+            "proposal_id": p["id"],
+            "model_code": p["model_code"],
+            "status": p["status"],
+            "scene_type": p.get("scene_type"),
+            "scene_display_name": p.get("scene_display_name"),
+            "guard_passed": p.get("guard_passed"),
+            "hub_proposal_url": f"http://localhost:8088/?view=agent&proposal_id={p['id']}&session_id={quote(p.get('session_id') or '')}",
+        }
+    except Exception:
+        return {"ok": False, "status": "offline"}
+
+
+@app.post("/api/inspect_single_frame")
+async def inspect_single_frame(
+    station_id: str = Form("STATION-01"),
+    sn: str = Form(""),
+    simulate_tilt: bool = Form(False),
+    file: UploadFile = File(...),
+):
+    """Single-frame inspection endpoint for terminal_wiring / surface_defect / ONNX packs with LKG crash protection."""
+    st = get_station(station_id)
+    with st.lock:
+        pack = st.loaded_pack
+    if pack is None:
+        raise HTTPException(400, f"{st.station_id} 尚未加载算法包")
+
+    raw_bytes = await file.read()
+    arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+    frame_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if frame_bgr is None:
+        raise HTTPException(400, "无法解码上传图像")
+    if simulate_tilt:
+        frame_bgr = _apply_tilt(frame_bgr)
+
+    save_name = f"IMG_{st.station_id}_{int(time.time()*1000)}.png"
+    save_path = os.path.join(CACHE_DIR, save_name)
+    cv2.imwrite(save_path, frame_bgr)
+
+    sc = pack["manifest"].get("scene_type", "led_marquee")
+    try:
+        session = get_scene(sc).create_session(pack, fps=25.0)
+        await asyncio.to_thread(session.process_frame, frame_bgr)
+        final_res = await asyncio.to_thread(session.finalize)
+        with st.lock:
+            st.infer_error_streak = 0
+    except Exception as e:
+        with st.lock:
+            st.infer_error_streak += 1
+            streak = st.infer_error_streak
+        if streak >= 3:
+            _rollback_station_to_lkg(st, f"连续 {streak} 次推理异常: {e}")
+        raise HTTPException(500, f"单帧推理异常: {e}")
+
+    return await asyncio.to_thread(_report_final_to_hub, st, pack, final_res, sn, save_path)
 
 
 @app.post("/api/captured/push_to_hub")
@@ -722,11 +1047,16 @@ def _report_final_to_hub(st: StationState, pack: dict, res: dict, sn: str, video
 
     sn_val = sn.strip() or f"SN-{st.station_id[-2:]}-{datetime.datetime.now().strftime('%H%M%S')}"
     m = pack["manifest"]
+    scene_type = m.get("scene_type", "led_marquee")
+    reported_at = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     payload = {
         "station_id": st.station_id,
         "sn": sn_val,
         "model_code": m["model_code"],
         "pack_version": m["version"],
+        "scene_type": scene_type,
+        "metrics": res.get("metrics") or {},
+        "reported_at": reported_at,
         "overall": res["overall"],
         "ng_count": res["ng_count"],
         "checked_steps": res["checked_steps"],
@@ -746,15 +1076,18 @@ def _report_final_to_hub(st: StationState, pack: dict, res: dict, sn: str, video
             result_id = r.json().get("result_id")
     except Exception:
         hub_ok = False
+    if not hub_ok:
+        _enqueue_outbox(payload)
 
     local_id = f"LOC-{int(time.time()*1000)}"
     ov_name = f"OV_{st.station_id}_{int(time.time()*1000)}.jpg"
     cv2.imwrite(os.path.join(CACHE_DIR, ov_name), res["overview_bgr"], [cv2.IMWRITE_JPEG_QUALITY, 84])
 
     with st.lock:
-        st.total_run += 1
-        if res["overall"] == "PASS":
-            st.pass_run += 1
+        if res["overall"] in ("PASS", "NG"):
+            st.total_run += 1
+            if res["overall"] == "PASS":
+                st.pass_run += 1
         st.last_run_info = {
             "local_id": local_id,
             "station_id": st.station_id,
@@ -762,6 +1095,7 @@ def _report_final_to_hub(st: StationState, pack: dict, res: dict, sn: str, video
             "sn": sn_val,
             "model_code": m["model_code"],
             "pack_version": m["version"],
+            "scene_type": scene_type,
             "overall": res["overall"],
             "ng_count": res["ng_count"],
             "defects": res["defects"],
@@ -895,9 +1229,9 @@ async def ws_hikvision_stream(ws: WebSocket):
             reader = None
             return
 
-        # Inspect mode: feed every frame from network stream into RealtimeInspectionSession
-        # Also record a compact local MP4 clip so operators can push false-positive clips back to Hub!
-        session = RealtimeInspectionSession(pack, fps=fps)
+        # Inspect mode: feed every frame from network stream into scene-appropriate inspection session
+        scene_type = pack["manifest"].get("scene_type", "led_marquee")
+        session = get_scene(scene_type).create_session(pack, fps=fps)
         send_every = max(1, int(round(fps / 18.0)))
         idx = 0
         frm = first_frame
@@ -987,7 +1321,8 @@ async def ws_stream_video(ws: WebSocket):
         fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
 
-        session = RealtimeInspectionSession(pack, fps=fps)
+        scene_type = pack["manifest"].get("scene_type", "led_marquee")
+        session = get_scene(scene_type).create_session(pack, fps=fps)
         send_every = max(1, int(round(fps / 20.0)))
         frame_interval = (1.0 / max(10.0, fps)) / max(0.25, speed)
 
@@ -1080,8 +1415,9 @@ async def ws_live_camera(ws: WebSocket):
                 if msg.get("bg_jpg_b64"):
                     arr = np.frombuffer(base64.b64decode(msg["bg_jpg_b64"]), dtype=np.uint8)
                     init_bg = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-                session = RealtimeInspectionSession(pack, fps=fps, initial_bg=init_bg)
-                await ws.send_json({"type": "started", "total_steps": len(pack["steps"])})
+                scene_type = pack["manifest"].get("scene_type", "led_marquee")
+                session = get_scene(scene_type).create_session(pack, fps=fps, initial_bg=init_bg)
+                await ws.send_json({"type": "started", "total_steps": len(pack.get("steps") or pack.get("slots") or []) or 1})
 
             elif mtype == "frame" and session is not None:
                 arr = np.frombuffer(base64.b64decode(msg["jpg_b64"]), dtype=np.uint8)

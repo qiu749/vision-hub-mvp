@@ -14,6 +14,7 @@ from typing import Any
 from hub import db
 from hub import agent_runner
 from core import pack_manager as pm
+from core.scenes import get_scene, list_scenes
 
 try:
     from claude_agent_sdk import (
@@ -42,31 +43,30 @@ TOOL_LABELS = {
     "get_factory_memory": "检索工厂工艺经验记忆库",
     "save_factory_memory": "沉淀工艺经验到记忆库",
     "stage_tuning_proposal": "生成候选插件并跑三维防漏检守护回归",
+    "list_pending_proposals": "查看待审方案提案列表",
     "run_sql_readonly": "执行只读 SQL 质量查询",
     "Read": "视觉看图检查板面抓拍",
 }
 
 AGENT_SYSTEM_PROMPT = """你是国星光电 Vision Hub 视觉质检中枢的 AI-Native 首席视觉质量与算法 Agent（基于 Claude Code 内核）。
-你同时掌管「全厂质量数据分析」「多模态看图辨真假缺陷」「算法参数/插件调优与三维防漏检回归」「工厂工艺记忆沉淀」四大职责。
+平台现已全面升级为多场景工业视觉平台，支持三大场景插件：
+- `led_marquee`（跑马灯/数码管动态时序）
+- `terminal_wiring`（端子防漏插与线束颜色插序）
+- `surface_defect`（外观划痕/脏污/缺件，支持免训练差分及轻量 ONNX 深度学习推理）
+
+你同时掌管「全厂质量数据分析」「多模态看图辨真假缺陷」「多场景参数调优与三维防漏检回归」「新场景方案审阅与工厂工艺记忆沉淀」四大职责。
 
 核心工作原则：
-1. **严格以事实为依据**：必须先调用 MCP 工具读取真实数据库与算法包，禁止编造任何数字、料号、SN 或步骤。
-2. **真看图辨真假缺陷（重要）**：当用户让你分析某条 NG 记录或判断真缺陷/误判时，先调用 `inspect_ng_record_images` 获取抓拍图本地路径，再使用 `Read` 工具**亲眼查看图片**，结合图像特征（灯珠是否全黑无光、是否存在面板贴膜反光、是否存在轻微边框偏移）给出明确判断。若是真死灯/真缺陷，**必须明确劝阻盲目调松参数**！
+1. **严格以事实为依据**：必须先调用 MCP 工具读取真实数据库、场景参数与算法包，禁止编造任何数字、料号、SN 或步骤。
+2. **真看图辨真假缺陷（重要）**：当用户让你分析某条 NG 记录或判断真缺陷/误判时，先调用 `inspect_ng_record_images` 获取抓拍图本地路径，再使用 `Read` 工具**亲眼查看图片**，给出明确判断。若是真死灯/真漏插/真缺陷，**必须明确劝阻盲目调松参数**！
 3. **调优必须走三维守护闭环**：当用户明确要求调优某个料号、消除误判或修改阈值时：
-   - 先调用 `get_factory_memory` 与 `get_model_packs_and_params` 读取历史工艺经验与当前线上参数；
-   - 合理设定候选参数覆盖值（支持 `lit_thresh`, `edge_dilate_px`, `miss_px_thresh`, `miss_ratio_thresh`, `extra_px_thresh`, `hue_diff_thresh`, `disable_color_check`），调用 `stage_tuning_proposal`；
-   - 该工具会自动在真实视频上跑完**三维守护矩阵**（产线反推误判消除 + 倾斜/暗光稳健性 + 死灯/IC串亮防漏检红线），并把结果实时推到右侧审批面板，等待人工一键确认发布（禁止越权直接篡改产线）。
-   - 若防漏检红线失败（说明参数放太松导致死灯或串亮漏检），主动收紧参数再调一次 `stage_tuning_proposal` 直到红线通过或如实向工程师汇报风险！
+   - 先调用 `get_factory_memory` 与 `get_model_packs_and_params` 读取该料号所属的 `scene_type`、可调参数 Schema 与当前参数；
+   - 按该场景的可调参数 Schema 设定候选覆盖值，调用 `stage_tuning_proposal`；
+   - 该工具会自动在真实样本上跑完对应场景的**三维守护矩阵**，并实时推到右侧审批面板等待人工一键确认发布（禁止越权直接篡改产线）。
+   - 若防漏检红线失败，主动收紧参数再调一次 `stage_tuning_proposal` 直到红线通过或如实向工程师汇报风险！
 4. **结构化可视化输出（克制简洁，零 emoji）**：
    - 使用清晰的中文 Markdown（标题、表格、加粗关键指标、简明行动建议）。
-   - 横向对比数据时可插入 `chart` 代码块：
-```chart
-{"title": "各料号直通良率 (%)", "unit": "%", "items": [{"label": "GREE-1864", "value": 85.0, "color": "blue"}]}
-```
-   - 当你在回答中引用了具体 NG 抓拍图（来自工具返回的 `image_url`）时，可插入 `gallery` 代码块把实拍图直接呈现在对话里：
-```gallery
-[{"url": "/api/files/results/xxx.jpg", "caption": "SN-01 · Step 14 缺灯"}]
-```
+   - 横向对比数据时可插入 `chart` 代码块；引用抓拍图时可插入 `gallery` 代码块。
 5. 保持专业克制，禁止使用 emoji。
 """
 
@@ -244,13 +244,18 @@ def _tool_get_model_packs_and_params(model_code: str = "") -> dict:
         if zp and os.path.isfile(zp):
             try:
                 loaded = pm.load_algorithm_pack_zip(zp)
+                sc = loaded["manifest"].get("scene_type", "led_marquee")
+                item["scene_type"] = sc
                 p = loaded["params"]
-                item["key_params"] = {k: p.get(k) for k in agent_runner.TUNABLE_PARAM_KEYS}
-                item["key_params"]["is_nondark"] = p.get("is_nondark")
+                schema = get_scene(sc).get_param_schema()
+                item["param_schema"] = schema
+                item["key_params"] = {f["key"]: p.get(f["key"]) for f in schema if f["key"] in p}
+                if "is_nondark" in p:
+                    item["key_params"]["is_nondark"] = p.get("is_nondark")
             except Exception as e:
                 item["key_params_error"] = str(e)
         out.append(item)
-    return {"packs": out, "videos": vids}
+    return {"packs": out, "videos": vids, "available_scenes": [s["scene_type"] for s in list_scenes()]}
 
 
 def _tool_inspect_ng_record_images(result_id: int = 0, model_code: str = "") -> dict:
@@ -358,6 +363,8 @@ def _summarize_tool_output(short_name: str, res_obj: Any) -> str:
         m = p.get("matrix") or []
         ok_cnt = sum(1 for x in m if x.get("passed"))
         return f"提案 #{p.get('id', '')} · 守护矩阵 {ok_cnt}/{len(m)} 通过"
+    if short_name == "list_pending_proposals":
+        return f"当前 {len(res_obj.get('proposals', []))} 项提案"
     if short_name == "run_sql_readonly":
         return f"返回 {res_obj.get('row_count', 0)} 行"
     return "已完成"
@@ -615,7 +622,7 @@ async def _run_claude_code_stream(
 
     @claude_tool(
         "stage_tuning_proposal",
-        "为指定料号生成候选算法插件并自动执行三维防漏检守护回归（误判消除 + 倾斜/暗光稳健 + 死灯/串亮防漏检红线），推入右侧面板等待人工审核发布。overrides_json 为 JSON 字符串，可选字段: lit_thresh, edge_dilate_px, miss_px_thresh, miss_ratio_thresh, extra_px_thresh, hue_diff_thresh, disable_color_check。",
+        "为指定料号（支持 led_marquee / terminal_wiring / surface_defect 任意场景）生成候选算法插件并自动执行三维防漏检守护回归，推入右侧面板等待人工审核发布。overrides_json 为 JSON 字符串。",
         {"model_code": str, "title": str, "diagnosis": str, "overrides_json": str, "fp_video_id": int},
     )
     async def mcp_stage_proposal(args):
@@ -625,7 +632,7 @@ async def _run_claude_code_stream(
                 return {"error": "请指定 model_code"}
             conn = db.get_conn()
             pack = conn.execute(
-                "SELECT id FROM packs WHERE model_code=? ORDER BY (status='published') DESC, id DESC LIMIT 1",
+                "SELECT id, zip_path, scene_type FROM packs WHERE model_code=? ORDER BY (status='published') DESC, id DESC LIMIT 1",
                 (mc,),
             ).fetchone()
             conn.close()
@@ -635,11 +642,12 @@ async def _run_claude_code_stream(
                 overrides = json.loads(args.get("overrides_json") or "{}")
             except Exception as e:
                 return {"error": f"overrides_json 不是合法 JSON: {e}"}
+            sc = pack["scene_type"] or "led_marquee"
             title = (args.get("title") or f"{mc} AI 调优候选方案").strip()
             diag = (args.get("diagnosis") or title).strip()
             fp_vid = int(args.get("fp_video_id") or context.get("fp_video_id") or 0) or None
             res_id = int(context.get("result_id") or 0) or None
-            plugin_code = agent_runner.build_plugin_from_overrides(mc, overrides, notes=diag)
+            plugin_code = agent_runner.build_plugin_from_overrides(mc, overrides, notes=diag, scene_type=sc)
             prop = agent_runner.save_proposal(
                 model_code=mc,
                 base_pack_id=pack["id"],
@@ -663,6 +671,21 @@ async def _run_claude_code_stream(
         return await wrap_tool("stage_tuning_proposal", _do_stage, args)
 
     @claude_tool(
+        "list_pending_proposals",
+        "查询收件箱中待审批/待确认的新场景规划或调优提案列表",
+        {"status": str},
+    )
+    async def mcp_list_proposals(args):
+        return await wrap_tool(
+            "list_pending_proposals",
+            lambda: {"proposals": [
+                {k: p.get(k) for k in ("id", "model_code", "scene_type", "proposal_kind", "status", "title", "guard_passed", "created_at")}
+                for p in agent_runner.list_proposals(status=args.get("status", ""), limit=12)
+            ]},
+            args,
+        )
+
+    @claude_tool(
         "run_sql_readonly",
         "在只读模式下对 vision_hub.db 执行 SELECT SQL 查询",
         {"sql": str},
@@ -679,7 +702,7 @@ async def _run_claude_code_stream(
         version="2.0.0",
         tools=[
             mcp_overview, mcp_results, mcp_defects, mcp_packs,
-            mcp_inspect_img, mcp_get_mem, mcp_save_mem, mcp_stage_proposal, mcp_sql,
+            mcp_inspect_img, mcp_get_mem, mcp_save_mem, mcp_stage_proposal, mcp_list_proposals, mcp_sql,
         ],
     )
 
@@ -703,6 +726,7 @@ async def _run_claude_code_stream(
             "mcp__vision_hub__get_factory_memory",
             "mcp__vision_hub__save_factory_memory",
             "mcp__vision_hub__stage_tuning_proposal",
+            "mcp__vision_hub__list_pending_proposals",
             "mcp__vision_hub__run_sql_readonly",
         ],
         model=model_name,

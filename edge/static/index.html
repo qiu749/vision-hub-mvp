@@ -143,6 +143,13 @@
   .vb-live { border-color: rgba(37, 99, 235, 0.55); }
   .vb-pass { border-color: rgba(16, 185, 129, 0.55); background: rgba(16, 185, 129, 0.08); animation: verdictPop .26s var(--ease-spring); }
   .vb-ng { border-color: rgba(239, 68, 68, 0.55); background: rgba(239, 68, 68, 0.08); animation: verdictPop .26s var(--ease-spring); }
+  .vb-warn { border-color: rgba(245, 158, 11, 0.55); background: rgba(245, 158, 11, 0.08); animation: verdictPop .26s var(--ease-spring); }
+  .intent-pill {
+    border: 1px solid var(--border-strong); background: var(--input); color: var(--text-2);
+    padding: 4px 10px; border-radius: 99px; font-size: 11.5px; cursor: pointer; transition: all .14s;
+  }
+  .intent-pill:hover, .intent-pill.active { border-color: var(--primary); color: #fff; background: rgba(37,99,235,.18); }
+  .tag-warn { color: #fbbf24; border-color: rgba(245,158,11,.35); background: rgba(245,158,11,.10); }
   .vb-big { font-size: 26px; font-weight: 750; letter-spacing: .4px; line-height: 1.05; }
   .vb-sub { font-size: 11.5px; color: var(--text-2); margin-top: 3px; }
   .vb-metrics { display: flex; gap: 18px; text-align: right; flex-shrink: 0; white-space: nowrap; }
@@ -302,18 +309,45 @@
     <div class="stations-grid" id="stations-grid"></div>
   </section>
 
-  <!-- TAB 2: HIKVISION CAMERA SETUP & SAMPLE CAPTURE -->
+  <!-- TAB 2: HIKVISION CAMERA SETUP & AI INTAKE CAPTURE (MOMENT 1) -->
   <section id="view-capture" class="tab-view">
     <div class="cam-grid" id="cam-grid"></div>
     <div class="card">
       <div class="card-title">
-        <span>已采集样板视频</span>
-        <button class="btn btn-xs" onclick="loadCapturedList()">刷新</button>
+        <span>本地样本与中枢 AI 规划提交</span>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <label class="btn btn-xs" style="cursor:pointer;">
+            导入本地图/视频
+            <input type="file" id="edge-up-sample" accept=".mp4,.avi,.mov,.png,.jpg,.jpeg" style="display:none;" onchange="uploadLocalSample(this)" />
+          </label>
+          <button class="btn btn-xs" onclick="loadCapturedList()">刷新</button>
+        </div>
+      </div>
+      <div id="intake-bar" style="background:var(--input);border:1px solid var(--border);border-radius:8px;padding:12px;margin-bottom:12px;display:flex;flex-direction:column;gap:9px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span style="font-size:12px;color:var(--text-2);font-weight:550;">检测意图快选</span>
+            <button type="button" class="intent-pill" onclick="pickIntentPill(this, '检测跑马灯逐灯亮灭、死灯、IC串亮与灯序')">跑马灯亮灭/死灯</button>
+            <button type="button" class="intent-pill" onclick="pickIntentPill(this, '检测端子是否漏插以及红黄蓝绿线束插序是否正确')">端子漏插/线色错序</button>
+            <button type="button" class="intent-pill" onclick="pickIntentPill(this, '检测表面划痕、脏污、丝印缺印或元器件缺件')">表面划痕/脏污/缺件</button>
+          </div>
+          <span id="intake-s0-badge" class="tag" style="display:none;"></span>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+          <select id="intake-file" style="max-width:220px;" onchange="runInstantS0Check(this.value)"></select>
+          <input id="intake-mc" placeholder="新料号编码 (如 TERM-4P)" style="max-width:170px;" />
+          <input id="intake-note" placeholder="一句话说明检测要求（留空由中枢 AI 自动识别）" style="flex:1;min-width:200px;" />
+          <button class="btn btn-primary" id="btn-intake-go" onclick="submitEdgeIntake()">提交中枢 AI 规划</button>
+        </div>
+        <div id="intake-live-row" style="display:none;align-items:center;justify-content:space-between;gap:10px;padding-top:6px;border-top:1px solid var(--border);">
+          <span id="intake-live-text" style="font-size:12px;color:var(--text-2);"></span>
+          <a id="intake-live-link" class="btn btn-xs btn-primary" target="_blank" style="display:none;">打开中枢审批 ↗</a>
+        </div>
       </div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>采集时间</th><th>工位</th><th>文件名</th><th>大小</th><th>上传至中枢建模</th></tr></thead>
-          <tbody id="tb-captured"><tr><td colspan="5" style="text-align:center;color:var(--muted);padding:18px;">暂无本地采集视频</td></tr></tbody>
+          <thead><tr><th>采集时间</th><th>工位</th><th>类型</th><th>文件名</th><th>大小</th><th>操作</th></tr></thead>
+          <tbody id="tb-captured"><tr><td colspan="6" style="text-align:center;color:var(--muted);padding:18px;">暂无本地采集样本</td></tr></tbody>
         </table>
       </div>
     </div>
@@ -456,11 +490,11 @@ function buildDetectDOM() {
           <select id="src-sel-${sid}" style="max-width:130px;" onchange="onSrcChange('${sid}', this.value)">
             <option value="desktop" selected>桌面样本</option>
             <option value="hikvision">海康相机流</option>
-            <option value="upload">上传视频</option>
+            <option value="upload">上传图/视频</option>
             <option value="camera">本机摄像头</option>
           </select>
           <select id="desk-vid-${sid}" style="flex:2;"></select>
-          <input type="file" id="up-vid-${sid}" accept=".mp4,.avi,.mov" style="display:none;flex:2;" />
+          <input type="file" id="up-vid-${sid}" accept=".mp4,.avi,.mov,.png,.jpg,.jpeg" style="display:none;flex:2;" />
           <span id="hik-badge-${sid}" style="display:none;font-size:11.5px;color:var(--text-2);flex:2;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">已绑定相机流</span>
         </div>
         <div class="op-row">
@@ -523,7 +557,8 @@ function buildCaptureDOM() {
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
         <button class="btn" id="btn-test-${sid}" onclick="testHikStream('${sid}')">测试连通</button>
         <button class="btn" id="btn-prev-${sid}" onclick="toggleHikPreview('${sid}')">实时取景</button>
-        <button class="btn btn-primary" id="btn-cap-${sid}" onclick="toggleCaptureVideo('${sid}')">采集样板视频</button>
+        <button class="btn btn-primary" id="btn-cap-${sid}" onclick="toggleCaptureVideo('${sid}')">录动态视频</button>
+        <button class="btn" id="btn-snap-${sid}" onclick="captureStaticSnap('${sid}')">抓拍静图</button>
         <button class="btn" onclick="fillMockHik('${sid}')">模拟海康流</button>
       </div>
     </div>
@@ -680,24 +715,153 @@ function toggleCaptureVideo(sid) {
   ws.onclose = () => { ST[sid].capturing = false; cb.className = 'btn btn-primary'; cb.textContent = '采集样板视频'; };
 }
 
-async function loadCapturedList() {
+async function captureStaticSnap(sid) {
+  const url = document.getElementById(`hik-url-${sid}`).value.trim();
+  if (!url) return toast('请填写流地址或点「模拟海康流」');
+  const btn = document.getElementById(`btn-snap-${sid}`);
+  btn.disabled = true; btn.textContent = '抓拍中...';
+  try {
+    const r = await (await fetch('/api/capture_snapshot', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ station_id: sid, stream_url: url })
+    })).json();
+    if (!r.ok) throw new Error(r.detail || '抓拍失败');
+    document.getElementById(`cam-empty-${sid}`).style.display = 'none';
+    const img = document.getElementById(`cam-img-${sid}`);
+    img.src = 'data:image/jpeg;base64,' + r.snapshot_b64;
+    img.style.display = 'block';
+    document.getElementById(`cap-st-${sid}`).className = 'tag tag-pass';
+    document.getElementById(`cap-st-${sid}`).textContent = '已抓拍静图';
+    renderS0Badge(r.s0);
+    toast(`已抓拍 ${r.filename}`);
+    await loadCapturedList(r.filename);
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    btn.disabled = false; btn.textContent = '抓拍静图';
+  }
+}
+
+async function uploadLocalSample(inputEl) {
+  const f = inputEl.files && inputEl.files[0];
+  if (!f) return;
+  const fd = new FormData();
+  fd.append('station_id', 'STATION-01');
+  fd.append('file', f);
+  try {
+    const r = await (await fetch('/api/upload_captured_sample', { method: 'POST', body: fd })).json();
+    if (!r.ok) throw new Error(r.detail || '导入失败');
+    renderS0Badge(r.s0);
+    toast(`已导入 ${r.filename}`);
+    await loadCapturedList(r.filename);
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    inputEl.value = '';
+  }
+}
+
+function renderS0Badge(s0) {
+  const b = document.getElementById('intake-s0-badge');
+  if (!b || !s0) return;
+  b.style.display = 'inline-flex';
+  if (s0.ok) {
+    const st = s0.stats || {};
+    b.className = 'tag tag-pass';
+    b.textContent = `体检通过 · ${st.width||0}×${st.height||0} · 亮度 ${st.mean_luma||0} · ${st.is_dynamic_video ? '动态视频' : '静态图'}`;
+  } else {
+    b.className = 'tag tag-ng';
+    b.textContent = `体检未过 · ${s0.reject_reason || '画面异常'}`;
+  }
+}
+
+async function runInstantS0Check(filename) {
+  if (!filename) return;
+  const fd = new FormData(); fd.append('filename', filename);
+  try {
+    const s0 = await (await fetch('/api/captured/quality_check', { method: 'POST', body: fd })).json();
+    renderS0Badge(s0);
+  } catch (e) {}
+}
+
+function pickIntentPill(btn, text) {
+  document.querySelectorAll('.intent-pill').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  document.getElementById('intake-note').value = text;
+}
+
+let intakePollTimer = null;
+async function submitEdgeIntake() {
+  const fn = document.getElementById('intake-file').value;
+  if (!fn) return toast('请先采集或导入一个样板视频/图片');
+  const code = document.getElementById('intake-mc').value.trim().toUpperCase();
+  const intent = document.getElementById('intake-note').value.trim();
+  const btn = document.getElementById('btn-intake-go');
+  btn.disabled = true; btn.textContent = '提交中...';
+  try {
+    const r = await (await fetch('/api/captured/submit_intake', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ station_id: 'STATION-01', model_code: code, filename: fn, intent })
+    })).json();
+    if (!r.ok) {
+      if (r.status === 'rejected_media') {
+        renderS0Badge({ ok: false, reject_reason: r.reject_reason });
+        return toast(`画面体检未通过: ${r.reject_reason}`);
+      }
+      throw new Error(r.detail || '提交失败');
+    }
+    const row = document.getElementById('intake-live-row');
+    const txt = document.getElementById('intake-live-text');
+    const lnk = document.getElementById('intake-live-link');
+    row.style.display = 'flex';
+    txt.textContent = `提案 #${r.proposal_id} (${r.model_code}) 已送达中枢 · 后台 AI 路由与守护验证中...`;
+    lnk.href = r.hub_proposal_url; lnk.style.display = 'inline-flex';
+    toast(`已提交中枢 AI 规划 #${r.proposal_id}`);
+    if (intakePollTimer) clearInterval(intakePollTimer);
+    intakePollTimer = setInterval(async () => {
+      try {
+        const st = await (await fetch(`/api/proposal_status/${r.proposal_id}`)).json();
+        if (!st.ok) return;
+        const map = { planning: 'AI 路由与试建模中...', needs_clarify: '需在中枢确认检测目标', pending: '方案就绪 · 待中枢审批', approved: '已批准上线', need_training_data: '需补采样本走 ONNX 训练', error: '规划异常' };
+        txt.textContent = `提案 #${st.proposal_id} (${st.model_code} · ${st.scene_display_name || st.scene_type || ''}) · ${map[st.status] || st.status}`;
+        if (['pending', 'needs_clarify', 'approved', 'need_training_data', 'error'].includes(st.status)) {
+          clearInterval(intakePollTimer); intakePollTimer = null;
+        }
+      } catch (e) {}
+    }, 2500);
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    btn.disabled = false; btn.textContent = '提交中枢 AI 规划';
+  }
+}
+
+async function loadCapturedList(selectFilename = '') {
   const rows = await (await fetch('/api/captured_list')).json();
+  const sel = document.getElementById('intake-file');
+  if (sel) {
+    const cur = selectFilename || sel.value;
+    sel.innerHTML = rows.length
+      ? rows.map(r => `<option value="${r.filename}">${r.filename} (${r.media_kind === 'image' ? '静图' : '视频'})</option>`).join('')
+      : '<option value="">暂无本地样本</option>';
+    if (cur && rows.some(r => r.filename === cur)) sel.value = cur;
+    if (sel.value) runInstantS0Check(sel.value);
+  }
   document.getElementById('tb-captured').innerHTML = rows.length ? rows.map((r, i) => `
     <tr>
       <td style="color:var(--muted);white-space:nowrap;">${r.created_at}</td>
       <td style="white-space:nowrap;">${r.station_id}</td>
+      <td style="white-space:nowrap;"><span class="tag ${r.media_kind==='image'?'tag-blue':''}">${r.media_kind==='image'?'静图':'视频'}</span></td>
       <td style="font-family:monospace;font-size:12px;">${r.filename}</td>
       <td style="white-space:nowrap;">${r.size_mb} MB</td>
       <td style="white-space:nowrap;">
         <div style="display:flex;gap:6px;align-items:center;">
-          <input id="cap-mc-${i}" placeholder="料号编码" style="width:120px;padding:4px 8px;" />
-          <button class="btn btn-primary btn-xs" id="cap-up-${i}" onclick="pushCapturedRow(${i}, '${r.station_id}', '${r.filename}')">传中枢建模</button>
+          <button class="btn btn-primary btn-xs" onclick="document.getElementById('intake-file').value='${r.filename}';runInstantS0Check('${r.filename}');document.getElementById('intake-mc').focus();">选入 AI 规划</button>
           <a class="btn btn-xs" href="${r.download_url}" download>下载</a>
-          <a class="btn btn-link btn-xs" id="cap-go-${i}" target="_blank" style="display:none;color:#93c5fd;">去建模 ↗</a>
         </div>
       </td>
     </tr>
-  `).join('') : '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:18px;">暂无本地采集视频</td></tr>';
+  `).join('') : '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:18px;">暂无本地采集样本</td></tr>';
 }
 
 async function pushCapturedRow(idx, sid, filename) {
@@ -782,7 +946,24 @@ async function startRun(sid) {
   let sourceType = 'desktop', filename = document.getElementById(`desk-vid-${sid}`).value;
   if (s.mode === 'upload') {
     const f = document.getElementById(`up-vid-${sid}`).files[0];
-    if (!f) { setRunUI(sid, false); return toast('请选择视频文件'); }
+    if (!f) { setRunUI(sid, false); return toast('请选择图片或视频文件'); }
+    const isImage = /\.(png|jpe?g|bmp|webp)$/i.test(f.name);
+    if (isImage) {
+      setRunUI(sid, true);
+      try {
+        const fd = new FormData();
+        fd.append('station_id', sid);
+        fd.append('sn', sn);
+        fd.append('simulate_tilt', tilt ? 'true' : 'false');
+        fd.append('file', f);
+        const res = await (await fetch('/api/inspect_single_frame', { method: 'POST', body: fd })).json();
+        if (res.detail) throw new Error(res.detail);
+        onWsMsg(sid, res);
+      } catch (e) {
+        onWsMsg(sid, { type: 'error', msg: e.message });
+      }
+      return;
+    }
     const fd = new FormData(); fd.append('file', f);
     const up = await (await fetch('/api/upload_temp_video', { method: 'POST', body: fd })).json();
     sourceType = 'upload'; filename = up.temp_name;
@@ -856,10 +1037,11 @@ function onWsMsg(sid, d) {
     setRunUI(sid, false);
     document.getElementById(`prog-${sid}`).style.width = '100%';
     const ok = (d.overall === 'PASS');
-    document.getElementById(`v-banner-${sid}`).className = 'verdict-banner ' + (ok ? 'vb-pass' : 'vb-ng');
-    document.getElementById(`v-big-${sid}`).textContent = ok ? 'PASS' : `NG (${d.ng_count})`;
-    document.getElementById(`v-big-${sid}`).style.color = ok ? '#34d399' : '#f87171';
-    document.getElementById(`v-sub-${sid}`).textContent = `${d.sn} · ${d.model_code} ${d.pack_version} · ${d.hub_reported ? '已上报' : '离线缓存'}`;
+    const warn = (d.overall === 'ENV_WARN');
+    document.getElementById(`v-banner-${sid}`).className = 'verdict-banner ' + (ok ? 'vb-pass' : (warn ? 'vb-warn' : 'vb-ng'));
+    document.getElementById(`v-big-${sid}`).textContent = ok ? 'PASS' : (warn ? 'ENV WARN' : `NG (${d.ng_count})`);
+    document.getElementById(`v-big-${sid}`).style.color = ok ? '#34d399' : (warn ? '#fbbf24' : '#f87171');
+    document.getElementById(`v-sub-${sid}`).textContent = `${d.sn} · ${d.model_code} ${d.pack_version} · ${warn ? '环境异常(不计良率)' : (d.hub_reported ? '已上报' : '离线队列待补报')}`;
     document.getElementById(`m-ang-${sid}`).textContent = `${d.angle_deg>=0?'+':''}${d.angle_deg}°`;
     document.getElementById(`m-ng-${sid}`).textContent = d.ng_count;
     if (d.overview_jpg_b64) {
@@ -953,12 +1135,14 @@ async function loadDesktop() {
   STATION_IDS.forEach(sid => { const el = document.getElementById(`desk-vid-${sid}`); if (el) el.innerHTML = opts; });
 }
 
+const SCENE_NAMES = { led_marquee: '跑马灯', terminal_wiring: '端子插序', surface_defect: '外观检测' };
 async function pollStatus() {
   try {
     const data = await (await fetch('/api/status')).json();
+    const pending = data.outbox_pending || 0;
     document.getElementById('hub-pill').innerHTML = data.hub_online
-      ? '<span class="dot dot-on"></span><span>中枢在线</span>'
-      : '<span class="dot dot-off"></span><span>离线模式</span>';
+      ? `<span class="dot dot-on"></span><span>中枢在线${pending > 0 ? ` · 补报中(${pending})` : ''}</span>`
+      : `<span class="dot dot-off"></span><span>离线自治中${pending > 0 ? ` · 待补报 ${pending} 条` : ''}</span>`;
     STATION_IDS.forEach(sid => {
       const s = data.stations && data.stations[sid];
       if (!s) return;
@@ -966,9 +1150,11 @@ async function pollStatus() {
       document.getElementById(`shift-${sid}`).textContent = `本班次 ${s.total_run} · 良率 ${yr}`;
       if (s.manifest) {
         ST[sid].manifest = s.manifest;
-        document.getElementById(`pack-${sid}`).textContent = `${s.manifest.model_code} ${s.manifest.version} · ${s.manifest.step_count}步`;
+        const scLabel = SCENE_NAMES[s.scene_type] || s.scene_type || '视觉';
+        const unit = s.input_mode === 'single_frame' ? `${s.manifest.step_count}区` : `${s.manifest.step_count}步`;
+        document.getElementById(`pack-${sid}`).textContent = `${s.manifest.model_code} ${s.manifest.version} · ${scLabel} · ${unit}`;
         if (ST[sid].lastPackId !== null && ST[sid].lastPackId !== s.loaded_pack_id) {
-          toast(`${sid} 已切换算法: ${s.manifest.model_code} ${s.manifest.version}`);
+          toast(`${sid} 已热切换算法: ${s.manifest.model_code} ${s.manifest.version}`);
         }
         ST[sid].lastPackId = s.loaded_pack_id;
       }

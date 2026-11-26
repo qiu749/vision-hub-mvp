@@ -1054,6 +1054,43 @@
   }
   .mem-card-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; }
   .mem-card-body { font-size: 12px; color: var(--text-2); line-height: 1.5; }
+  /* CANVAS ROI STUDIO & MULTISCENE UX ADDITIONS */
+  .roi-wrap { display: flex; flex-direction: column; gap: 8px; }
+  .roi-stage {
+    background: #04070d; border: 1px solid var(--border-strong); border-radius: 8px;
+    display: flex; align-items: center; justify-content: center; overflow: hidden; padding: 2px;
+  }
+  .roi-canvas { display: block; cursor: crosshair; max-width: 100%; height: auto; }
+  .roi-toolbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .intent-pill {
+    border: 1px solid var(--border-strong); background: var(--input); color: var(--text-2);
+    padding: 5px 11px; border-radius: 99px; font-size: 11.5px; cursor: pointer; transition: all .14s;
+  }
+  .intent-pill:hover, .intent-pill.active { border-color: var(--primary); color: #fff; background: rgba(37,99,235,.18); }
+  .tag-warn { color: #fbbf24; border-color: rgba(245,158,11,.35); background: rgba(245,158,11,.10); }
+  .clarify-cards { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+  .clarify-card {
+    text-align: left; width: 100%; padding: 10px 12px; border-radius: 8px;
+    background: var(--surface); border: 1px solid rgba(59,130,246,.35); color: var(--text);
+    cursor: pointer; transition: background .14s, border-color .14s;
+  }
+  .clarify-card:hover { background: rgba(37,99,235,.14); border-color: var(--primary); }
+  .clarify-card b { display: block; font-size: 12.5px; margin-bottom: 2px; color: #93c5fd; }
+  .clarify-card span { font-size: 11.5px; color: var(--text-2); }
+  .prop-tl { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); font-size: 11.5px; }
+  .prop-tl-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--text-2); }
+  .inbox-sec-head { font-size: 11px; font-weight: 600; color: var(--muted); padding: 8px 10px 4px; letter-spacing: .3px; }
+  .inbox-item {
+    display: flex; flex-direction: column; gap: 3px; padding: 8px 10px; border-radius: 8px;
+    cursor: pointer; border: 1px solid transparent; transition: background .12s, border-color .12s;
+  }
+  .inbox-item:hover { background: rgba(255,255,255,.05); }
+  .inbox-item.active { background: rgba(37,99,235,.12); border-color: rgba(59,130,246,.35); }
+  .st-alert-strip {
+    margin-top: 8px; padding: 8px 10px; border-radius: 7px;
+    background: rgba(239,68,68,.10); border: 1px solid rgba(239,68,68,.35);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; color: #fca5a5;
+  }
   @media (max-width: 980px) {
     .ag-side-pane { position: absolute; right: 0; top: 0; bottom: 0; z-index: 25; width: min(400px, 92vw); box-shadow: -12px 0 32px rgba(0,0,0,0.5); }
   }
@@ -1168,7 +1205,10 @@
         </div>
       </div>
 
-      <div class="section-head"><h3>产线工位</h3></div>
+      <div class="section-head">
+        <h3>产线工位</h3>
+        <span id="ov-disk-health" class="tag" style="font-size:11px;">存储检测中...</span>
+      </div>
       <div class="station-grid" id="station-wall"></div>
 
       <div class="card">
@@ -1210,6 +1250,7 @@
             <button class="active" onclick="setResFilter('', this)">全部</button>
             <button onclick="setResFilter('NG', this)">NG</button>
             <button onclick="setResFilter('PASS', this)">PASS</button>
+            <button onclick="setResFilter('ENV_WARN', this)">环境异常</button>
           </div>
           <select id="flt-model" style="width:160px;" onchange="loadResultsFiltered()">
             <option value="">全部料号</option>
@@ -1233,13 +1274,18 @@
     <!-- VIEW 4: AI-NATIVE UNIFIED VISION AGENT (ANALYTICS + VISUAL DIAGNOSIS + 3-WAY GUARD TUNING + MEMORY) -->
     <div id="view-analytics" class="view">
       <div class="ag-shell">
-        <!-- Collapsible Left History Drawer (Hidden by Default) -->
+        <!-- Collapsible Left Inbox & History Drawer -->
         <div class="ag-rail" id="ag-rail">
           <div class="ag-rail-top">
-            <span class="ag-rail-title">历史对话</span>
+            <span class="ag-rail-title">提案收件箱与对话</span>
             <button class="cl-icon-btn" style="padding:4px 8px;font-size:12px;" onclick="toggleAgHistory()">收起</button>
           </div>
-          <div class="ag-sess-list" id="ag-sess-list"></div>
+          <div class="ag-sess-list" style="display:flex;flex-direction:column;gap:4px;">
+            <div class="inbox-sec-head">待审提案 INBOX</div>
+            <div id="ag-inbox-list" style="display:flex;flex-direction:column;gap:3px;margin-bottom:8px;"></div>
+            <div class="inbox-sec-head" style="border-top:1px solid var(--border);padding-top:10px;">历史对话</div>
+            <div id="ag-sess-list" style="display:flex;flex-direction:column;gap:2px;"></div>
+          </div>
           <div class="ag-rail-foot">
             <span>全厂快照</span>
             <span><b id="ag-snap-total" style="color:var(--cl-text);">-</b> · <b id="ag-snap-yield">-</b></span>
@@ -1304,15 +1350,58 @@
             </div>
 
             <div class="ag-side-body" id="prop-body-matrix">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                <span class="tag tag-blue" id="prop-scene-badge">场景</span>
+                <div style="display:flex;align-items:center;gap:6px;" id="prop-route-switch-wrap">
+                  <select id="prop-route-sel" style="width:132px;padding:3px 7px;font-size:11.5px;">
+                    <option value="led_marquee">跑马灯时序</option>
+                    <option value="terminal_wiring">端子插序</option>
+                    <option value="surface_defect">外观 / ONNX</option>
+                  </select>
+                  <button class="btn btn-xs" onclick="overrideActiveProposalRoute()">切换路线</button>
+                </div>
+              </div>
+              <div id="prop-timeline-wrap" style="display:none;"></div>
               <div id="prop-guard-banner"></div>
               <div style="font-size:12px;color:var(--text-2);line-height:1.55;" id="prop-diagnosis"></div>
 
-              <div class="wb-art-imgbox" style="min-height:185px;">
-                <img id="prop-proof-img" style="display:none;max-height:240px;cursor:zoom-in;" onclick="openImgModal('守护回归对比图', this.src)" />
+              <!-- ADAPTIVE VISUAL STAGE: Canvas ROI (terminal/surface) OR Key Steps (led) OR Training Data -->
+              <div id="prop-canvas-section" style="display:none;">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;flex-wrap:wrap;gap:6px;">
+                  <span style="font-size:11.5px;color:var(--text-2);font-weight:600;">交互式画布标注 (拖拽微调后复测)</span>
+                  <div style="display:flex;gap:5px;flex-wrap:wrap;">
+                    <button class="btn btn-xs" id="prop-vlm-reann-btn" onclick="reVlmAnnotateActiveProposal()">VLM 重标</button>
+                    <button class="btn btn-primary btn-xs" id="prop-save-boxes-btn" onclick="saveCanvasBoxesAndReverify()">保存框并复测</button>
+                    <a class="btn btn-xs" id="prop-exp-yolo" href="#" target="_blank">导出 YOLO</a>
+                    <a class="btn btn-xs" id="prop-exp-coco" href="#" target="_blank">COCO</a>
+                  </div>
+                </div>
+                <div id="prop-roi-host"></div>
+              </div>
+
+              <div id="prop-led-steps-section" style="display:none;">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+                  <span style="font-size:11.5px;color:var(--text-2);font-weight:600;">关键步骤快速核验（点击放大）</span>
+                  <span id="prop-led-steps-cnt" style="font-size:11px;color:var(--muted);"></span>
+                </div>
+                <div id="prop-led-steps-strip" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(98px,1fr));gap:6px;max-height:165px;overflow-y:auto;"></div>
+              </div>
+
+              <div id="prop-training-section" style="display:none;padding:12px;border-radius:8px;background:var(--bg);border:1px solid rgba(245,158,11,.35);flex-direction:column;gap:8px;">
+                <div style="font-size:12.5px;font-weight:600;color:#fbbf24;">样本积累中 · 建议走 ONNX 深度学习模型</div>
+                <div style="font-size:12px;color:var(--text-2);" id="prop-training-desc">已建立数据收集任务（目标：30 张良品 + 5 张典型不良）。若已有外部训好的 .onnx 模型，可直接导入上线。</div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button class="btn btn-primary btn-xs" onclick="openQuickWizard('onnx', AG.activeProposal ? AG.activeProposal.model_code : '')">直接导入 .onnx 模型</button>
+                  <button class="btn btn-xs" onclick="overrideActiveProposalRoute('surface_defect')">先用免训练差分试跑</button>
+                </div>
+              </div>
+
+              <div class="wb-art-imgbox" style="min-height:175px;" id="prop-proof-box">
+                <img id="prop-proof-img" style="display:none;max-height:230px;cursor:zoom-in;" onclick="openImgModal('守护回归对比图', this.src)" />
                 <span id="prop-proof-empty" style="font-size:12px;color:var(--muted);">点击下方矩阵行查看对应场景对比图</span>
               </div>
 
-              <div>
+              <div id="prop-matrix-section">
                 <div style="font-size:11.5px;color:var(--text-2);font-weight:600;margin-bottom:6px;">三维防漏检守护回归矩阵（修改前 → 候选）</div>
                 <div class="table-wrap" style="background:var(--bg);border:1px solid var(--border);border-radius:8px;">
                   <table>
@@ -1332,7 +1421,7 @@
                 </div>
               </div>
 
-              <div style="padding-top:8px;border-top:1px solid var(--border);">
+              <div id="prop-tweak-section" style="padding-top:8px;border-top:1px solid var(--border);">
                 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
                   <span style="font-size:11.5px;color:var(--text-2);font-weight:600;">人工微调参数并复测</span>
                   <button class="btn btn-xs" id="prop-retest-btn" onclick="retestActiveProposal()">微调并重跑守护矩阵</button>
@@ -1355,12 +1444,12 @@
               </label>
               <div style="display:flex;align-items:center;gap:8px;">
                 <select id="prop-push-st" style="flex:1;min-width:0;padding:6px 8px;font-size:12px;">
-                  <option value="STATION-01">发布并下发 STATION-01</option>
-                  <option value="STATION-02">发布并下发 STATION-02</option>
-                  <option value="ALL">发布并下发全部工位</option>
+                  <option value="STATION-01">先灰度 STATION-01 (观察20板)</option>
+                  <option value="STATION-02">先灰度 STATION-02 (观察20板)</option>
+                  <option value="ALL">直接全量下发全部工位</option>
                   <option value="NONE">仅存为新版本</option>
                 </select>
-                <button class="btn btn-primary btn-sm" id="prop-approve-btn" onclick="approveActiveProposal()">确认发布</button>
+                <button class="btn btn-primary btn-sm" id="prop-approve-btn" onclick="approveActiveProposal()">批准发布</button>
               </div>
             </div>
           </div>
@@ -1554,7 +1643,16 @@
   </div>
 </div>
 
+<script src="/static/js/roi_studio.js"></script>
 <script>
+const SCENE_BADGES = {
+  led_marquee: '跑马灯时序',
+  terminal_wiring: '端子插序',
+  surface_defect: '外观 / ONNX',
+  pending_route: '路由中',
+};
+let roiStudioInst = null;
+let propPollTimer = null;
 const VIEW_TITLES = {
   overview: '总览',
   studio: '料号与算法',
@@ -1631,14 +1729,23 @@ async function api(url, opts={}) {
 }
 
 async function refreshAll() {
-  const [dash, studio, packs, stations, cfg, desk, recent, pendingProps] = await Promise.all([
+  const [dash, studio, packs, stations, cfg, desk, recent, allProps, sysHealth] = await Promise.all([
     api('/api/dashboard'), api('/api/models/studio'), api('/api/packs'),
     api('/api/stations'), api('/api/agent_config'), api('/api/desktop_videos'),
-    api('/api/results?limit=6'), api('/api/proposals?status=pending').catch(() => [])
+    api('/api/results?limit=6'), api('/api/proposals?limit=25').catch(() => []),
+    api('/api/system/health').catch(() => null),
   ]);
   cacheStudio = studio; cachePacks = packs; cacheStations = stations; cacheDesktop = desk; cacheRecent = recent;
-  AG.pendingProposals = pendingProps || [];
+  AG.allProposals = allProps || [];
+  AG.pendingProposals = (allProps || []).filter(p => ['pending', 'needs_clarify', 'planning', 'need_training_data'].includes(p.status));
   renderPendingProposalIndicators();
+  renderAgInboxList();
+
+  const dhEl = document.getElementById('ov-disk-health');
+  if (dhEl && sysHealth) {
+    dhEl.className = 'tag ' + (sysHealth.low_disk_warning ? 'tag-warn' : 'tag-pass');
+    dhEl.textContent = `存储健康 · 剩余 ${sysHealth.disk_free_gb} GB · WAL`;
+  }
 
   document.getElementById('nav-st-cnt').textContent = `${dash.online_stations}/${dash.total_stations}`;
   document.getElementById('nav-mod-cnt').textContent = studio.length;
@@ -1670,8 +1777,11 @@ async function refreshAll() {
     <div class="station-card">
       <div class="st-head">
         <div>
-          <div class="st-id"><span class="dot ${s.online?'dot-live':'dot-gray'}"></span>${s.station_id}</div>
-          <div class="st-ip">${s.ip_addr}</div>
+          <div class="st-id">
+            <span class="dot ${s.online?'dot-live':'dot-gray'}"></span>${s.station_id}
+            ${s.canary_total > 0 ? `<span class="tag tag-blue" style="margin-left:6px;">灰度观察 ${s.canary_done}/${s.canary_total}</span>` : ''}
+          </div>
+          <div class="st-ip">${s.ip_addr} · ${SCENE_BADGES[s.scene_type] || s.scene_type || '视觉'}</div>
         </div>
         <a class="btn btn-text btn-xs" href="http://localhost:8089/?station=${s.station_id}" target="_blank">打开工位屏 ↗</a>
       </div>
@@ -1682,7 +1792,13 @@ async function refreshAll() {
       <div class="st-switch">
         <select id="wall-sel-${s.station_id}" style="flex:1;">${packOpts}</select>
         <button class="btn btn-sm" onclick="assignFrom('wall-sel-${s.station_id}', '${s.station_id}')">切换</button>
+        ${s.lkg_label && !s.overkill_alert ? `<button class="btn btn-xs" title="回滚至 ${s.lkg_label}" onclick="rollbackStation('${s.station_id}')">回滚 LKG</button>` : ''}
       </div>
+      ${s.overkill_alert ? `
+        <div class="st-alert-strip">
+          <span>连续 NG ${s.consec_ng} 次 · 疑似新版本过杀</span>
+          ${s.lkg_label ? `<button class="btn btn-xs" style="border-color:#ef4444;color:#fff;background:#dc2626;" onclick="rollbackStation('${s.station_id}')">一键秒退 ${s.lkg_label}</button>` : ''}
+        </div>` : ''}
     </div>
   `).join('') : '<div class="card" style="color:var(--muted);text-align:center;">等待产线工位接入</div>';
 
@@ -1696,28 +1812,30 @@ async function refreshAll() {
       <td style="color:var(--muted);white-space:nowrap;">${r.created_at.slice(5)}</td>
       <td style="white-space:nowrap;font-weight:600;">${r.sn}</td>
       <td style="white-space:nowrap;">${r.model_code} <span style="color:var(--muted);">${r.pack_version}</span></td>
-      <td style="white-space:nowrap;"><span class="tag ${r.overall==='PASS'?'tag-pass':'tag-ng'}"><span class="dot ${r.overall==='PASS'?'dot-green':'dot-red'}"></span>${r.overall}${r.ng_count>0?' '+r.ng_count:''}</span>${r.flagged_fp?' <span class="tag tag-blue">已反推</span>':''}</td>
+      <td style="white-space:nowrap;"><span class="tag ${r.overall==='PASS'?'tag-pass':(r.overall==='ENV_WARN'?'tag-warn':'tag-ng')}"><span class="dot ${r.overall==='PASS'?'dot-green':'dot-red'}"></span>${r.overall}${r.ng_count>0?' '+r.ng_count:''}</span>${r.flagged_fp?' <span class="tag tag-blue">已反推</span>':''}</td>
       <td style="white-space:nowrap;"><button class="btn btn-text btn-xs" onclick="openResultDetailObj(cacheRecent[${i}])">详情</button></td>
     </tr>
   `).join('') : '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:20px;">暂无记录</td></tr>';
 
   document.getElementById('model-grid').innerHTML = studio.length ? studio.map((m, idx) => {
     const ap = m.active_pack;
+    const sc = (ap && ap.scene_type) || m.scene_type || 'led_marquee';
+    const scName = SCENE_BADGES[sc] || sc;
     return `
     <div class="model-card">
       <div class="model-media" onclick="${ap && ap.preview_path ? `openImgModal('${m.model_code} ${ap.version}', '/api/files/${ap.preview_path}')` : ''}">
         ${ap && ap.preview_path ? `<img src="/api/files/${ap.preview_path}" />` : '<span style="color:var(--muted);">待建模</span>'}
-        <span class="ver-tag">${ap ? ap.version : '-'}</span>
+        <span class="ver-tag">${ap ? `${ap.version} · ${scName}` : scName}</span>
       </div>
       <div class="model-body">
         <div class="model-head">
           <h4>${m.model_code}</h4>
-          <span class="model-spec">${ap ? `${ap.step_count} 步 · ${ap.fps} fps` : '-'}</span>
+          <span class="model-spec">${ap ? (sc === 'led_marquee' ? `${ap.step_count} 步 · ${ap.fps} fps` : `${ap.step_count} 区域 · ${scName}`) : '-'}</span>
         </div>
         <div class="model-note">${ap ? (ap.notes || '自动建模模板') : '待生成算法包'}</div>
         <div class="model-actions">
           ${ap ? `<button class="btn btn-primary btn-sm" style="flex:1" onclick="assignPackSelected(${ap.id})">下发工位</button>` : ''}
-          ${ap ? `<button class="btn btn-sm" onclick="openPackVerifyModal(${ap.id}, '${m.model_code}', '${ap.version}', '/api/files/${ap.preview_path}')">预览与测试</button>` : ''}
+          ${ap && sc === 'led_marquee' ? `<button class="btn btn-sm" onclick="openPackVerifyModal(${ap.id}, '${m.model_code}', '${ap.version}', '/api/files/${ap.preview_path}')">预览与测试</button>` : ''}
           ${ap ? `<button class="btn btn-sm" onclick="launchWorkbench('${m.model_code}', ${ap.id})">AI 调优</button>` : ''}
           <button class="btn btn-sm" onclick="openVersionDrawer(${idx})">版本 (${m.packs.length})</button>
         </div>
@@ -1740,7 +1858,7 @@ async function loadResultsFiltered() {
       <td style="color:var(--muted);white-space:nowrap;">${r.created_at.slice(5)}</td>
       <td style="white-space:nowrap;font-weight:600;">${r.sn}</td>
       <td style="white-space:nowrap;">${r.model_code} <span style="color:var(--muted);">${r.pack_version}</span></td>
-      <td style="white-space:nowrap;"><span class="tag ${r.overall==='PASS'?'tag-pass':'tag-ng'}"><span class="dot ${r.overall==='PASS'?'dot-green':'dot-red'}"></span>${r.overall}${r.ng_count>0?' '+r.ng_count:''}</span>${r.flagged_fp?' <span class="tag tag-blue">已反推</span>':''}</td>
+      <td style="white-space:nowrap;"><span class="tag ${r.overall==='PASS'?'tag-pass':(r.overall==='ENV_WARN'?'tag-warn':'tag-ng')}"><span class="dot ${r.overall==='PASS'?'dot-green':'dot-red'}"></span>${r.overall}${r.ng_count>0?' '+r.ng_count:''}</span>${r.flagged_fp?' <span class="tag tag-blue">已反推</span>':''}</td>
       <td style="white-space:nowrap;color:var(--text-2);">${r.angle_deg>=0?'+':''}${r.angle_deg}°</td>
       <td style="min-width:160px;">
         ${r.defects.length ? `<span class="reason-text">Step ${r.defects[0].step}: ${r.defects[0].reason}${r.defects.length>1?' (+'+(r.defects.length-1)+')':''}</span>` : `<span class="ok-text">${r.checked_steps} 步正常</span>`}
@@ -1761,80 +1879,220 @@ function setResFilter(val, btn) {
   loadResultsFiltered();
 }
 
+async function rollbackStation(stationId) {
+  try {
+    const r = await api(`/api/stations/${encodeURIComponent(stationId)}/rollback`, { method: 'POST' });
+    showToast(`${stationId} 已秒级回滚至 ${r.rolled_back_to}`, 4000);
+    refreshAll();
+  } catch (e) {
+    showToast(e.message, 4000);
+  }
+}
+
 // =========================================================================
-// 3-STAGE STREAMING NEW MODEL WIZARD (Config -> Live Build -> Preview & Verify)
+// UNIFIED NEW MODEL INTAKE MODAL (AI Router Intake + Manual Scene + ONNX Import)
 // =========================================================================
 let wizBuiltPack = null;
 
-function openQuickWizard() {
+function openQuickWizard(initTab = 'ai', presetCode = '') {
   wizBuiltPack = null;
   const deskOpts = cacheDesktop.map(v => `<option value="${v.filename}">${v.filename} (${v.size_mb} MB)</option>`).join('');
-  openModal('新建料号', `
-    <div id="wiz-stage-1">
+  openModal('新建料号 / AI 方案规划', `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:8px;">
+      <div class="seg" id="wiz-mode-seg">
+        <button class="${initTab==='ai'?'active':''}" onclick="switchWizMode('ai', this)">AI 智能规划 (推荐)</button>
+        <button class="${initTab==='manual'?'active':''}" onclick="switchWizMode('manual', this)">手动指定场景</button>
+        <button class="${initTab==='onnx'?'active':''}" onclick="switchWizMode('onnx', this)">导入 ONNX 模型</button>
+      </div>
+      <span style="font-size:11.5px;color:var(--muted);">上传视频或静图，自动路由场景并跑守护验收</span>
+    </div>
+
+    <!-- TAB 1: AI INTAKE DROPZONE (MOMENT 2) -->
+    <div id="wiz-pane-ai" style="display:${initTab==='ai'?'block':'none'};">
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
-        <div class="field"><label>料号编码</label><input id="wiz-code" placeholder="例如 GREE-2026A" /></div>
-        <div class="field"><label>备注</label><input id="wiz-note" placeholder="可选" /></div>
-      </div>
-      <div class="field">
-        <label>样板视频来源</label>
-        <select id="wiz-src" onchange="document.getElementById('wiz-up-box').style.display=this.value==='upload'?'block':'none';document.getElementById('wiz-dk-box').style.display=this.value==='desktop'?'block':'none';">
-          <option value="desktop">桌面样板视频</option>
-          <option value="upload">上传本地视频 (.mp4 / .avi)</option>
-        </select>
-      </div>
-      <div id="wiz-dk-box" class="field"><label>选择视频</label><select id="wiz-desk">${deskOpts}</select></div>
-      <div id="wiz-up-box" class="field" style="display:none;"><label>视频文件</label><input type="file" id="wiz-file" accept=".mp4,.avi,.mov,.mkv" /></div>
-      <button class="btn btn-primary" style="width:100%;padding:9px;margin-top:4px;" id="wiz-start-btn" onclick="startStreamingBuild()">开始自动建模</button>
-    </div>
-
-    <div id="wiz-stage-2" style="display:none;">
-      <div class="stepper" id="wiz-stepper">
-        <div class="step-node" data-idx="1"><span class="step-dot">1</span><span>解析视频</span></div>
-        <div class="step-node" data-idx="2"><span class="step-dot">2</span><span>面板定位</span></div>
-        <div class="step-node" data-idx="3"><span class="step-dot">3</span><span>ROI 提取</span></div>
-        <div class="step-node" data-idx="4"><span class="step-dot">4</span><span>打包算法</span></div>
-      </div>
-      <div class="prog-track" style="margin-bottom:10px;"><div class="prog-bar shimmer" id="wiz-prog"></div></div>
-      <div id="wiz-status-line" style="font-size:12.5px;color:var(--text-2);margin-bottom:12px;display:flex;align-items:center;gap:8px;">
-        <span class="spinner"></span><span>初始化建模管道...</span>
-      </div>
-      <div class="scan-frame scanning" id="wiz-scan-box">
-        <div class="scan-beam"></div>
-        <img id="wiz-prev-img" style="display:none;" />
-        <span id="wiz-scan-placeholder" style="color:var(--muted);font-size:12.5px;">正在扫描跑马灯亮灭序列...</span>
-      </div>
-    </div>
-
-    <div id="wiz-stage-3" style="display:none;animation:viewIn .25s var(--ease-spring);">
-      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
-        <div style="font-weight:650;font-size:14px;" id="wiz-done-title">-</div>
-        <div class="param-strip" id="wiz-done-specs"></div>
-      </div>
-
-      <div class="scan-frame" id="wiz-result-frame" style="margin-bottom:12px;">
-        <div class="scan-beam"></div>
-        <img id="wiz-done-img" style="cursor:pointer;" onclick="openImgModal('模板 / 实测预览', this.src)" />
-      </div>
-
-      <div id="wiz-verify-banner" style="display:none;margin-bottom:12px;padding:10px 12px;border-radius:8px;background:var(--input);border:1px solid var(--border);justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-        <div id="wiz-verify-left"></div>
-        <div id="wiz-verify-right" style="font-size:12px;color:var(--text-2);"></div>
-      </div>
-
-      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-        <button class="btn" id="wiz-verify-btn" onclick="runWizardQuickVerify()">歪放实测 (+12.5°)</button>
-        <button class="btn" id="wiz-tune-btn" style="display:none;" onclick="jumpWizardToWorkbench()">进入 AI 调优</button>
-        <div style="margin-left:auto;display:flex;gap:8px;align-items:center;">
-          <select id="wiz-push-st" style="width:140px;padding:6px 8px;font-size:12px;">
-            <option value="STATION-01">下发 STATION-01</option>
-            <option value="STATION-02">下发 STATION-02</option>
-            <option value="ALL">下发全部工位</option>
+        <div class="field"><label>料号编码</label><input id="ai-wiz-code" value="${escHtml(presetCode)}" placeholder="例如 TERM-4P / GREE-2026A" /></div>
+        <div class="field">
+          <label>样本来源</label>
+          <select id="ai-wiz-src" onchange="document.getElementById('ai-wiz-up').style.display=this.value==='upload'?'block':'none';document.getElementById('ai-wiz-dk').style.display=this.value==='desktop'?'block':'none';">
+            <option value="upload">上传视频或静图 (.mp4 / .png / .jpg)</option>
+            <option value="desktop">桌面样板视频</option>
           </select>
-          <button class="btn btn-primary" onclick="pushWizardPack()">下发工位</button>
+        </div>
+      </div>
+      <div id="ai-wiz-up" class="field"><label>样板视频 / 静图文件</label><input type="file" id="ai-wiz-file" accept=".mp4,.avi,.mov,.mkv,.png,.jpg,.jpeg" /></div>
+      <div id="ai-wiz-dk" class="field" style="display:none;"><label>桌面视频</label><select id="ai-wiz-desk">${deskOpts}</select></div>
+      <div class="field">
+        <label>检测意图快选（可选）</label>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;">
+          <button type="button" class="intent-pill" onclick="pickHubIntent(this,'检测跑马灯逐灯亮灭、死灯、IC串亮与灯序')">跑马灯亮灭/死灯</button>
+          <button type="button" class="intent-pill" onclick="pickHubIntent(this,'检测端子是否漏插以及线束颜色插序')">端子漏插/线色错序</button>
+          <button type="button" class="intent-pill" onclick="pickHubIntent(this,'检测外观划痕、脏污、丝印缺印或元器件缺件')">外观划痕/脏污/缺件</button>
+          <button type="button" class="intent-pill" onclick="pickHubIntent(this,'检测0.1mm微米级金属划痕，需要深度学习ONNX模型')">微米级划痕 (ONNX)</button>
+        </div>
+        <input id="ai-wiz-intent" placeholder="一句话说明检测要求（留空由 AI 看图判断，需求模糊时会自动弹卡确认）" />
+      </div>
+      <button class="btn btn-primary" style="width:100%;padding:9px;" id="ai-wiz-go-btn" onclick="submitHubAiIntake()">提交 AI 规划并进入审批工作台</button>
+    </div>
+
+    <!-- TAB 2: MANUAL SCENE FALLBACK (100% deterministic offline) -->
+    <div id="wiz-pane-manual" style="display:${initTab==='manual'?'block':'none'};">
+      <div id="wiz-stage-1">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+          <div class="field"><label>料号编码</label><input id="wiz-code" value="${escHtml(presetCode)}" placeholder="例如 GREE-2026A" /></div>
+          <div class="field">
+            <label>指定视觉场景</label>
+            <select id="wiz-scene-type">
+              <option value="led_marquee">跑马灯 / 数码管时序 (视频)</option>
+              <option value="terminal_wiring">端子防漏插与线序 (静图)</option>
+              <option value="surface_defect">外观划痕 / 脏污差分 (静图)</option>
+            </select>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+          <div class="field">
+            <label>样板来源</label>
+            <select id="wiz-src" onchange="document.getElementById('wiz-up-box').style.display=this.value==='upload'?'block':'none';document.getElementById('wiz-dk-box').style.display=this.value==='desktop'?'block':'none';">
+              <option value="desktop">桌面样板视频</option>
+              <option value="upload">上传本地视频/静图</option>
+            </select>
+          </div>
+          <div class="field"><label>备注</label><input id="wiz-note" placeholder="可选" /></div>
+        </div>
+        <div id="wiz-dk-box" class="field"><label>选择视频</label><select id="wiz-desk">${deskOpts}</select></div>
+        <div id="wiz-up-box" class="field" style="display:none;"><label>样本文件</label><input type="file" id="wiz-file" accept=".mp4,.avi,.mov,.mkv,.png,.jpg,.jpeg" /></div>
+        <button class="btn btn-primary" style="width:100%;padding:9px;margin-top:4px;" id="wiz-start-btn" onclick="startStreamingBuild()">开始离线自动建模</button>
+      </div>
+
+      <div id="wiz-stage-2" style="display:none;">
+        <div class="stepper" id="wiz-stepper">
+          <div class="step-node" data-idx="1"><span class="step-dot">1</span><span>解析样本</span></div>
+          <div class="step-node" data-idx="2"><span class="step-dot">2</span><span>面板定位</span></div>
+          <div class="step-node" data-idx="3"><span class="step-dot">3</span><span>ROI 提取</span></div>
+          <div class="step-node" data-idx="4"><span class="step-dot">4</span><span>打包算法</span></div>
+        </div>
+        <div class="prog-track" style="margin-bottom:10px;"><div class="prog-bar shimmer" id="wiz-prog"></div></div>
+        <div id="wiz-status-line" style="font-size:12.5px;color:var(--text-2);margin-bottom:12px;display:flex;align-items:center;gap:8px;">
+          <span class="spinner"></span><span>初始化建模管道...</span>
+        </div>
+        <div class="preview-stage" id="wiz-scan-box" style="min-height:220px;">
+          <img id="wiz-prev-img" style="display:none;" />
+          <span id="wiz-scan-placeholder" style="color:var(--muted);font-size:12.5px;">正在提取特征模板...</span>
         </div>
       </div>
     </div>
+
+    <!-- TAB 3: IMPORT ONNX DEEP LEARNING MODEL -->
+    <div id="wiz-pane-onnx" style="display:${initTab==='onnx'?'block':'none'};">
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+        <div class="field"><label>料号编码</label><input id="onnx-code" value="${escHtml(presetCode)}" placeholder="例如 PCB-ONNX-01" /></div>
+        <div class="field">
+          <label>ONNX 推理协议</label>
+          <select id="onnx-proto">
+            <option value="yolo_det">YOLO 目标检测 (yolo_det)</option>
+            <option value="anomaly_map">异常分割热力图 (anomaly_map)</option>
+            <option value="classifier">良/不良二分类 (classifier)</option>
+          </select>
+        </div>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+        <div class="field"><label>ONNX 模型文件 (.onnx)</label><input type="file" id="onnx-file" accept=".onnx" /></div>
+        <div class="field"><label>参考预览图 (可选)</label><input type="file" id="onnx-ref" accept=".png,.jpg,.jpeg" /></div>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;">
+        <div class="field"><label>置信度阈值</label><input id="onnx-conf" type="number" step="0.05" value="0.45" /></div>
+        <div class="field"><label>缺陷类别 (逗号分隔)</label><input id="onnx-labels" value="scratch,stain,missing_part" /></div>
+        <div class="field">
+          <label>下发工位</label>
+          <select id="onnx-push">
+            <option value="STATION-01">灰度 STATION-01</option>
+            <option value="STATION-02">灰度 STATION-02</option>
+            <option value="NONE">仅存库</option>
+          </select>
+        </div>
+      </div>
+      <button class="btn btn-primary" style="width:100%;padding:9px;" id="onnx-go-btn" onclick="submitOnnxImport()">校验张量 + Dry-Run 打包上线</button>
+    </div>
   `);
+}
+
+function switchWizMode(tab, btn) {
+  document.querySelectorAll('#wiz-mode-seg button').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  ['ai', 'manual', 'onnx'].forEach(k => {
+    const el = document.getElementById('wiz-pane-' + k);
+    if (el) el.style.display = (k === tab) ? 'block' : 'none';
+  });
+}
+
+function pickHubIntent(btn, text) {
+  btn.parentElement.querySelectorAll('.intent-pill').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  document.getElementById('ai-wiz-intent').value = text;
+}
+
+async function submitHubAiIntake(forcedScene = '') {
+  const code = (document.getElementById('ai-wiz-code').value || '').trim().toUpperCase();
+  const src = document.getElementById('ai-wiz-src').value;
+  const intent = (document.getElementById('ai-wiz-intent').value || '').trim();
+  const btn = document.getElementById('ai-wiz-go-btn');
+  const fd = new FormData();
+  fd.append('model_code', code);
+  fd.append('intent', intent);
+  fd.append('forced_scene', forcedScene);
+  fd.append('trigger_source', 'hub_intake');
+  if (src === 'desktop') {
+    fd.append('desktop_filename', document.getElementById('ai-wiz-desk').value);
+  } else {
+    const f = document.getElementById('ai-wiz-file').files[0];
+    if (!f) return showToast('请先选择样本视频或图片');
+    fd.append('file', f);
+  }
+  btn.disabled = true; btn.innerHTML = '<span class="spinner"></span><span>S0 体检并提交规划...</span>';
+  try {
+    const r = await api('/api/intake/submit', { method: 'POST', body: fd });
+    if (!r.ok && r.status === 'rejected_media') {
+      showToast(`素材体检未过：${r.reject_reason}`, 5000);
+      btn.disabled = false; btn.textContent = '提交 AI 规划并进入审批工作台';
+      return;
+    }
+    closeModal();
+    showToast(`提案 #${r.proposal_id} 已提交，AI 路由与守护验证进行中...`, 3500);
+    goView('analytics');
+    await refreshAll();
+    if (r.session_id) await agSelectSession(r.session_id);
+    if (r.proposal_id) await openProposalArtifact(r.proposal_id);
+  } catch (e) {
+    showToast(e.message, 4500);
+    btn.disabled = false; btn.textContent = '提交 AI 规划并进入审批工作台';
+  }
+}
+
+async function submitOnnxImport() {
+  const code = document.getElementById('onnx-code').value.trim().toUpperCase();
+  const f = document.getElementById('onnx-file').files[0];
+  if (!code) return showToast('请填写料号编码');
+  if (!f) return showToast('请选择 .onnx 模型文件');
+  const btn = document.getElementById('onnx-go-btn');
+  const fd = new FormData();
+  fd.append('model_code', code);
+  fd.append('onnx_protocol', document.getElementById('onnx-proto').value);
+  fd.append('conf_thresh', document.getElementById('onnx-conf').value || '0.45');
+  fd.append('labels', document.getElementById('onnx-labels').value || 'defect');
+  fd.append('push_station_id', document.getElementById('onnx-push').value);
+  fd.append('onnx_file', f);
+  const rf = document.getElementById('onnx-ref').files[0];
+  if (rf) fd.append('ref_file', rf);
+  btn.disabled = true; btn.innerHTML = '<span class="spinner"></span><span>校验张量与 Dry-Run...</span>';
+  try {
+    const r = await api('/api/packs/import_onnx', { method: 'POST', body: fd });
+    showToast(`ONNX 算法包 ${r.model_code} ${r.version} 干跑通过，已发布 (${r.pushed_to})`, 4500);
+    closeModal();
+    refreshAll();
+  } catch (e) {
+    showToast(e.message, 5000);
+  } finally {
+    btn.disabled = false; btn.textContent = '校验张量 + Dry-Run 打包上线';
+  }
 }
 
 function setWizStep(idx, pct, detail) {
@@ -1852,6 +2110,36 @@ async function startStreamingBuild() {
   if (!code) return showToast('请填写料号编码');
   const note = document.getElementById('wiz-note').value.trim();
   const src = document.getElementById('wiz-src').value;
+  const forcedSc = document.getElementById('wiz-scene-type') ? document.getElementById('wiz-scene-type').value : 'led_marquee';
+
+  // For terminal_wiring / surface_defect manual mode, route directly through deterministic intake (forced_scene, use_vlm=false)
+  if (forcedSc !== 'led_marquee') {
+    const fd = new FormData();
+    fd.append('model_code', code);
+    fd.append('intent', note || forcedSc);
+    fd.append('forced_scene', forcedSc);
+    fd.append('use_vlm', 'false');
+    if (src === 'desktop') fd.append('desktop_filename', document.getElementById('wiz-desk').value);
+    else {
+      const f = document.getElementById('wiz-file').files[0];
+      if (!f) return showToast('请选择样本图像文件');
+      fd.append('file', f);
+    }
+    document.getElementById('wiz-start-btn').disabled = true;
+    try {
+      const r = await api('/api/intake/submit', { method: 'POST', body: fd });
+      if (!r.ok) throw new Error(r.reject_reason || '建包失败');
+      closeModal();
+      goView('analytics');
+      await refreshAll();
+      if (r.session_id) await agSelectSession(r.session_id);
+      if (r.proposal_id) await openProposalArtifact(r.proposal_id);
+    } catch (e) {
+      document.getElementById('wiz-start-btn').disabled = false;
+      showToast(e.message, 4500);
+    }
+    return;
+  }
 
   let payload = { model_code: code, notes: note, source_type: src };
   if (src === 'desktop') {
@@ -2846,7 +3134,101 @@ function switchPropSubTab(t) {
   document.getElementById('prop-body-code').style.display = (t === 'code') ? 'flex' : 'none';
 }
 
+function renderAgInboxList() {
+  const el = document.getElementById('ag-inbox-list');
+  if (!el) return;
+  const list = AG.pendingProposals || [];
+  if (!list.length) {
+    el.innerHTML = '<div style="padding:8px 10px;font-size:11.5px;color:var(--muted);">暂无待审提案</div>';
+    return;
+  }
+  const stMap = {
+    planning: ['规划中', 'tag-blue'],
+    needs_clarify: ['需确认', 'tag-warn'],
+    pending: ['待审批', 'tag-pass'],
+    need_training_data: ['需补数据', 'tag-warn'],
+  };
+  el.innerHTML = list.map(p => {
+    const [stLbl, stCls] = stMap[p.status] || [p.status, ''];
+    const active = AG.activeProposal && AG.activeProposal.id === p.id;
+    return `
+      <div class="inbox-item ${active ? 'active' : ''}" onclick="openInboxProposal(${p.id}, '${escHtml(p.session_id || '')}')">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <span style="font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">#${p.id} ${escHtml(p.model_code)}</span>
+          <span class="tag ${stCls}" style="font-size:10px;padding:1px 6px;">${stLbl}</span>
+        </div>
+        <div style="font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escHtml(SCENE_BADGES[p.scene_type] || p.scene_type)} · ${escHtml(p.input_intent || p.title || '')}</div>
+      </div>`;
+  }).join('');
+}
+
+async function openInboxProposal(pid, sid) {
+  if (sid) await agSelectSession(sid);
+  await openProposalArtifact(pid);
+  renderAgInboxList();
+}
+
+async function resolveClarifyProposal(pid, sceneType) {
+  try {
+    showToast(`已确认路线：${SCENE_BADGES[sceneType] || sceneType}，正在试建模与守护验证...`, 3500);
+    const p = await api(`/api/proposals/${pid}/clarify`, {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ scene_type: sceneType }),
+    });
+    await refreshAll();
+    if (p.session_id) await agSelectSession(p.session_id);
+    await openProposalArtifact(p);
+  } catch (e) {
+    showToast(e.message, 4500);
+  }
+}
+
+async function overrideActiveProposalRoute(forceScene = '') {
+  if (!AG.activeProposal) return;
+  const sc = forceScene || document.getElementById('prop-route-sel').value;
+  await resolveClarifyProposal(AG.activeProposal.id, sc);
+}
+
+async function reVlmAnnotateActiveProposal() {
+  if (!AG.activeProposal) return;
+  const btn = document.getElementById('prop-vlm-reann-btn');
+  btn.disabled = true; btn.textContent = '预标中...';
+  try {
+    const r = await api('/api/vlm/annotate', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ proposal_id: AG.activeProposal.id, scene_type: AG.activeProposal.scene_type, use_vlm: true }),
+    });
+    if (roiStudioInst && r.boxes) roiStudioInst.setBoxes(r.boxes);
+    showToast(r.note || `已预标 ${r.boxes ? r.boxes.length : 0} 个区域`);
+  } catch (e) {
+    showToast(e.message, 4000);
+  } finally {
+    btn.disabled = false; btn.textContent = 'VLM 重标';
+  }
+}
+
+async function saveCanvasBoxesAndReverify() {
+  if (!AG.activeProposal || !roiStudioInst) return;
+  const btn = document.getElementById('prop-save-boxes-btn');
+  btn.disabled = true; btn.innerHTML = '<span class="spinner"></span><span>保存复测...</span>';
+  try {
+    const boxes = roiStudioInst.getBoxes();
+    const updated = await api(`/api/proposals/${AG.activeProposal.id}/annotations`, {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ boxes }),
+    });
+    showToast(updated.guard_passed ? '框已保存：守护矩阵全部通过' : '框已保存：请注意红线未过项', 3500);
+    await openProposalArtifact(updated);
+    refreshAll();
+  } catch (e) {
+    showToast(e.message, 4500);
+  } finally {
+    btn.disabled = false; btn.textContent = '保存框并复测';
+  }
+}
+
 async function openProposalArtifact(propOrId) {
+  if (propPollTimer) { clearTimeout(propPollTimer); propPollTimer = null; }
   try {
     const p = (typeof propOrId === 'number' || typeof propOrId === 'string')
       ? await api(`/api/proposals/${propOrId}`)
@@ -2855,34 +3237,113 @@ async function openProposalArtifact(propOrId) {
     AG.activeProposal = p;
     openAgSidePane('proposal');
     switchPropSubTab('matrix');
+    renderAgInboxList();
+
     document.getElementById('prop-head-title').textContent = `提案 #${p.id} · ${p.model_code}`;
     const stTag = document.getElementById('prop-status-tag');
-    stTag.className = 'tag ' + (p.status === 'approved' ? 'tag-pass' : (p.guard_passed ? 'tag-blue' : 'tag-ng'));
-    stTag.textContent = p.status === 'approved' ? '已发布' : (p.guard_passed ? '待审核' : '红线告警');
+    const stTextMap = {
+      approved: ['已发布', 'tag-pass'],
+      planning: ['AI 规划中', 'tag-blue'],
+      needs_clarify: ['需确认目标', 'tag-warn'],
+      need_training_data: ['需补采样本', 'tag-warn'],
+      error: ['执行异常', 'tag-ng'],
+    };
+    const [lbl, cls] = stTextMap[p.status] || (p.guard_passed ? ['待审批', 'tag-blue'] : ['红线告警', 'tag-ng']);
+    stTag.className = 'tag ' + cls;
+    stTag.textContent = lbl;
 
-    document.getElementById('prop-guard-banner').innerHTML = p.guard_passed
-      ? `<div class="prop-guard-banner prop-guard-ok"><span class="dot dot-green"></span><span>三维防漏检守护红线全部通过（倾斜/暗光稳健 + 死灯/串亮拦截正常）</span></div>`
-      : `<div class="prop-guard-banner prop-guard-warn"><span class="dot dot-red"></span><span>警告：防漏检红线未全部通过，请收紧阈值并点击「微调并重跑」确认无漏检！</span></div>`;
+    const sc = p.scene_type || 'led_marquee';
+    document.getElementById('prop-scene-badge').textContent = p.scene_display_name || SCENE_BADGES[sc] || sc;
+    const rSel = document.getElementById('prop-route-sel');
+    if (rSel && ['led_marquee', 'terminal_wiring', 'surface_defect'].includes(sc)) rSel.value = sc;
+    document.getElementById('prop-route-switch-wrap').style.display = (p.proposal_kind === 'new_scene' && p.status !== 'approved') ? 'flex' : 'none';
+
+    // Compact S0->S4 Timeline
+    const tlWrap = document.getElementById('prop-timeline-wrap');
+    if (p.timeline && p.timeline.length) {
+      tlWrap.style.display = 'block';
+      tlWrap.innerHTML = `<div class="prop-tl">${p.timeline.map(s => `
+        <div class="prop-tl-row">
+          <span><span class="dot ${s.status==='done'?'dot-green':(s.status==='error'?'dot-red':'dot-live')}" style="margin-right:6px;"></span>${escHtml(s.label)}</span>
+          <span style="color:var(--muted);max-width:56%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(s.detail || '')}</span>
+        </div>`).join('')}</div>`;
+    } else {
+      tlWrap.style.display = 'none';
+    }
+
+    if (p.status === 'planning') {
+      document.getElementById('prop-guard-banner').innerHTML = `<div class="prop-guard-banner"><span class="spinner"></span><span>AI 正在执行场景路由、沙箱试建模与守护矩阵验收...</span></div>`;
+      propPollTimer = setTimeout(() => { if (AG.activeProposal && AG.activeProposal.id === p.id) openProposalArtifact(p.id); }, 2000);
+    } else if (p.status === 'needs_clarify') {
+      document.getElementById('prop-guard-banner').innerHTML = `<div class="prop-guard-banner prop-guard-warn"><span class="dot dot-red"></span><span>请在左侧对话或上方路线下拉框确认检测目标</span></div>`;
+    } else if (p.status === 'need_training_data') {
+      document.getElementById('prop-guard-banner').innerHTML = `<div class="prop-guard-banner prop-guard-warn"><span class="dot dot-red"></span><span>免训练规则无法保证此类微弱瑕疵稳定性，建议收集样本走 ONNX 深度学习</span></div>`;
+    } else {
+      document.getElementById('prop-guard-banner').innerHTML = p.guard_passed
+        ? `<div class="prop-guard-banner prop-guard-ok"><span class="dot dot-green"></span><span>防漏检守护红线全部通过（稳健性 + 缺陷拦截红线全绿）</span></div>`
+        : `<div class="prop-guard-banner prop-guard-warn"><span class="dot dot-red"></span><span>警告：防漏检红线未全部通过，请收紧阈值或调整画布框后重测！</span></div>`;
+    }
     document.getElementById('prop-diagnosis').textContent = p.diagnosis || p.title || '';
+
+    // Auto-morphing Right Visual Stage
+    if (roiStudioInst) { roiStudioInst.destroy(); roiStudioInst = null; }
+    const canvasSec = document.getElementById('prop-canvas-section');
+    const ledStepsSec = document.getElementById('prop-led-steps-section');
+    const trainSec = document.getElementById('prop-training-section');
+    const proofBox = document.getElementById('prop-proof-box');
+
+    canvasSec.style.display = 'none';
+    ledStepsSec.style.display = 'none';
+    trainSec.style.display = 'none';
+
+    if (p.status === 'need_training_data') {
+      trainSec.style.display = 'flex';
+    } else if ((sc === 'terminal_wiring' || sc === 'surface_defect') && p.media_url && p.status !== 'planning') {
+      canvasSec.style.display = 'block';
+      document.getElementById('prop-exp-yolo').href = `/api/annotations/${encodeURIComponent(p.model_code)}/export?fmt=yolo`;
+      document.getElementById('prop-exp-coco').href = `/api/annotations/${encodeURIComponent(p.model_code)}/export?fmt=coco`;
+      const host = document.getElementById('prop-roi-host');
+      roiStudioInst = new window.RoiStudio(host, {
+        sceneType: sc,
+        imageUrl: p.media_url,
+        boxes: p.annotations || [],
+      });
+    } else if (sc === 'led_marquee' && p.status !== 'planning') {
+      ledStepsSec.style.display = 'block';
+      document.getElementById('prop-led-steps-strip').innerHTML = '<span style="font-size:11.5px;color:var(--muted);">加载关键步骤中...</span>';
+      api(`/api/proposals/${p.id}/steps_preview`).then(sd => {
+        const keys = (sd.steps || []).filter(x => x.is_key).slice(0, 12);
+        document.getElementById('prop-led-steps-cnt').textContent = `共 ${sd.total_steps} 步 · 显示 ${keys.length} 关键步`;
+        document.getElementById('prop-led-steps-strip').innerHTML = keys.length ? keys.map(s => `
+          <div style="background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:4px;cursor:zoom-in;" onclick="openImgModal('Step ${s.step_no} (${s.dur_s}s)', '${s.full_url}')">
+            <img src="data:image/jpeg;base64,${s.thumb_b64}" style="width:100%;height:54px;object-fit:contain;background:#000;border-radius:4px;" />
+            <div style="font-size:10.5px;color:var(--text-2);margin-top:2px;text-align:center;">Step ${s.step_no}${s.is_full_on?' 全亮':''}</div>
+          </div>`).join('') : '<span style="font-size:11.5px;color:var(--muted);">暂无步骤缩略图</span>';
+      }).catch(() => {});
+    }
 
     const img = document.getElementById('prop-proof-img');
     const empty = document.getElementById('prop-proof-empty');
     if (p.overview_rel) {
+      proofBox.style.display = 'flex';
       img.src = `/api/files/${p.overview_rel}`;
       img.style.display = 'block';
       empty.style.display = 'none';
     } else {
+      proofBox.style.display = (canvasSec.style.display === 'block') ? 'none' : 'flex';
       img.style.display = 'none';
       empty.style.display = 'block';
     }
 
-    document.getElementById('prop-matrix-tb').innerHTML = (p.matrix || []).map((c, idx) => `
+    const hasMatrix = p.matrix && p.matrix.length > 0;
+    document.getElementById('prop-matrix-section').style.display = hasMatrix ? 'block' : 'none';
+    document.getElementById('prop-matrix-tb').innerHTML = (p.matrix || []).map((c) => `
       <tr>
         <td><div style="font-weight:500;">${escHtml(c.label)}</div><div style="font-size:10.5px;color:var(--muted);">${escHtml(c.group)}</div></td>
         <td style="color:var(--text-2);white-space:nowrap;">${escHtml(c.before || '-')}</td>
         <td style="white-space:nowrap;"><b>${escHtml(c.actual)}</b></td>
         <td style="white-space:nowrap;"><span class="tag ${c.passed?'tag-pass':'tag-ng'}">${c.passed?'通过':'未过'}</span></td>
-        <td>${c.overview_rel ? `<button class="btn btn-xs" onclick="document.getElementById('prop-proof-img').src='/api/files/${c.overview_rel}';document.getElementById('prop-proof-img').style.display='block';document.getElementById('prop-proof-empty').style.display='none';">看图</button>` : '-'}</td>
+        <td>${c.overview_rel ? `<button class="btn btn-xs" onclick="document.getElementById('prop-proof-box').style.display='flex';document.getElementById('prop-proof-img').src='/api/files/${c.overview_rel}';document.getElementById('prop-proof-img').style.display='block';document.getElementById('prop-proof-empty').style.display='none';">看图</button>` : '-'}</td>
       </tr>`).join('');
 
     const diffWrap = document.getElementById('prop-diff-wrap');
@@ -2895,21 +3356,29 @@ async function openProposalArtifact(propOrId) {
       diffWrap.style.display = 'none';
     }
 
+    // Dynamic Schema-Driven Parameter Controls
+    const schema = p.param_schema || [];
     const ap = p.after_params || {};
-    document.getElementById('prop-tweak-grid').innerHTML = `
-      <label class="tweak-field"><span>亮区阈值 (lit_thresh)</span><input type="number" id="tw-lit_thresh" value="${ap.lit_thresh ?? 42}" /></label>
-      <label class="tweak-field"><span>边缘膨胀 (px)</span><input type="number" id="tw-edge_dilate_px" value="${ap.edge_dilate_px ?? 7}" /></label>
-      <label class="tweak-field"><span>缺亮最小像素 (px)</span><input type="number" id="tw-miss_px_thresh" value="${ap.miss_px_thresh ?? 22}" /></label>
-      <label class="tweak-field"><span>串亮最小像素 (px)</span><input type="number" id="tw-extra_px_thresh" value="${ap.extra_px_thresh ?? 30}" /></label>
-      <label class="tweak-field"><span>色相容差 (°)</span><input type="number" id="tw-hue_diff_thresh" value="${ap.hue_diff_thresh ?? 24}" /></label>
-      <label class="tweak-field" style="justify-content:flex-end;">
-        <span style="display:flex;align-items:center;gap:6px;cursor:pointer;color:var(--text);">
-          <input type="checkbox" id="tw-disable_color_check" ${ap.disable_color_check ? 'checked' : ''} style="width:auto;" /> 单色免色检
-        </span>
-      </label>`;
+    const tweakSec = document.getElementById('prop-tweak-section');
+    if (schema.length && p.status === 'pending') {
+      tweakSec.style.display = 'block';
+      document.getElementById('prop-tweak-grid').innerHTML = schema.map(f => {
+        const val = ap[f.key] !== undefined ? ap[f.key] : f.default;
+        if (f.type === 'bool') {
+          return `<label class="tweak-field" style="justify-content:flex-end;"><span style="display:flex;align-items:center;gap:6px;cursor:pointer;color:var(--text);"><input type="checkbox" data-pkey="${f.key}" data-ptype="bool" ${val ? 'checked' : ''} style="width:auto;" /> ${escHtml(f.label)}</span></label>`;
+        }
+        return `<label class="tweak-field"><span>${escHtml(f.label)}</span><input type="number" step="${f.type==='float'?'0.02':'1'}" data-pkey="${f.key}" data-ptype="${f.type}" value="${val ?? ''}" /></label>`;
+      }).join('');
+    } else {
+      tweakSec.style.display = 'none';
+    }
 
     document.getElementById('prop-code-pre').textContent = p.plugin_code || '';
     document.getElementById('prop-approve-foot').style.display = (p.status === 'pending') ? 'flex' : 'none';
+    const appBtn = document.getElementById('prop-approve-btn');
+    if (appBtn) {
+      appBtn.textContent = p.proposal_kind === 'new_scene' ? '批准生成 V1.0' : '批准发布';
+    }
   } catch (e) {
     showToast('加载提案失败: ' + e.message, 4000);
   }
@@ -2920,14 +3389,14 @@ async function retestActiveProposal() {
   const btn = document.getElementById('prop-retest-btn');
   btn.disabled = true; btn.innerHTML = '<span class="spinner"></span><span>守护回归中</span>';
   try {
-    const overrides = {
-      lit_thresh: parseInt(document.getElementById('tw-lit_thresh').value),
-      edge_dilate_px: parseInt(document.getElementById('tw-edge_dilate_px').value),
-      miss_px_thresh: parseInt(document.getElementById('tw-miss_px_thresh').value),
-      extra_px_thresh: parseInt(document.getElementById('tw-extra_px_thresh').value),
-      hue_diff_thresh: parseInt(document.getElementById('tw-hue_diff_thresh').value),
-      disable_color_check: document.getElementById('tw-disable_color_check').checked,
-    };
+    const overrides = {};
+    document.querySelectorAll('#prop-tweak-grid [data-pkey]').forEach(el => {
+      const k = el.dataset.pkey;
+      const t = el.dataset.ptype;
+      if (t === 'bool') overrides[k] = el.checked;
+      else if (t === 'float') overrides[k] = parseFloat(el.value);
+      else overrides[k] = parseInt(el.value);
+    });
     const updated = await api(`/api/proposals/${AG.activeProposal.id}/retest`, {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({ overrides, notes: '人工微调参数复测' }),
@@ -2944,6 +3413,9 @@ async function retestActiveProposal() {
 
 async function approveActiveProposal() {
   if (!AG.activeProposal) return;
+  if (!AG.activeProposal.guard_passed && !confirm('当前提案存在未通过的防漏检红线项，确认仍要人工放行发布吗？')) {
+    return;
+  }
   const btn = document.getElementById('prop-approve-btn');
   const st = document.getElementById('prop-push-st').value;
   const saveMem = document.getElementById('prop-save-mem').checked;
@@ -2951,7 +3423,7 @@ async function approveActiveProposal() {
   try {
     const r = await api(`/api/proposals/${AG.activeProposal.id}/approve`, {
       method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ push_station_id: st, save_memory: saveMem }),
+      body: JSON.stringify({ push_station_id: st, save_memory: saveMem, canary_total: (st === 'ALL' || st === 'NONE') ? 0 : 20 }),
     });
     showToast(`已正式发布 ${r.published.model_code} ${r.published.version} → ${r.published.pushed_to}${r.memory ? '（已沉淀工艺记忆）' : ''}`, 4500);
     await openProposalArtifact(r.proposal);
@@ -2959,7 +3431,7 @@ async function approveActiveProposal() {
   } catch (e) {
     showToast(e.message, 4500);
   } finally {
-    btn.disabled = false; btn.textContent = '确认发布';
+    btn.disabled = false; btn.textContent = '批准发布';
   }
 }
 
@@ -3133,18 +3605,31 @@ async function agDeleteSession(sid) {
 
 function renderActionChipsHtml(actions) {
   if (!actions || !actions.length) return '';
-  return `<div class="ag-actions">${actions.map(a => {
-    if (a.kind === 'open_proposal' && a.proposal_id) {
-      return `<button class="cl-action-pill" style="border-color:rgba(59,130,246,0.45);color:#93c5fd;" onclick="openProposalArtifact(${a.proposal_id})">${escHtml(a.label)} →</button>`;
-    }
-    if (a.kind === 'workbench' && a.model_code) {
-      return `<button class="cl-action-pill" onclick="launchWorkbench('${escHtml(a.model_code)}')">${escHtml(a.label)} ↗</button>`;
-    }
-    if (a.kind === 'results_ng') {
-      return `<button class="cl-action-pill" onclick="goView('results');setResFilter('NG', document.querySelectorAll('#seg-overall button')[1])">${escHtml(a.label)} ↗</button>`;
-    }
-    return '';
-  }).join('')}</div>`;
+  const clarify = actions.filter(a => a.kind === 'clarify_choice');
+  const normal = actions.filter(a => a.kind !== 'clarify_choice');
+  let html = '';
+  if (clarify.length) {
+    html += `<div class="clarify-cards">${clarify.map(a => `
+      <button class="clarify-card" onclick="resolveClarifyProposal(${a.proposal_id}, '${escHtml(a.scene_type)}')">
+        <b>${escHtml(a.label)} →</b>
+        <span>${escHtml(a.desc || '')}</span>
+      </button>`).join('')}</div>`;
+  }
+  if (normal.length) {
+    html += `<div class="ag-actions">${normal.map(a => {
+      if (a.kind === 'open_proposal' && a.proposal_id) {
+        return `<button class="cl-action-pill" style="border-color:rgba(59,130,246,0.45);color:#93c5fd;" onclick="openProposalArtifact(${a.proposal_id})">${escHtml(a.label)} →</button>`;
+      }
+      if (a.kind === 'workbench' && a.model_code) {
+        return `<button class="cl-action-pill" onclick="launchWorkbench('${escHtml(a.model_code)}')">${escHtml(a.label)} ↗</button>`;
+      }
+      if (a.kind === 'results_ng') {
+        return `<button class="cl-action-pill" onclick="goView('results');setResFilter('NG', document.querySelectorAll('#seg-overall button')[1])">${escHtml(a.label)} ↗</button>`;
+      }
+      return '';
+    }).join('')}</div>`;
+  }
+  return html;
 }
 
 function renderActivityTimelineHtml(m, isLive=false) {
@@ -3490,8 +3975,12 @@ refreshAll().then(() => {
     };
     return;
   }
-  if (sp.get('view') === 'analytics') {
+  if (sp.get('view') === 'analytics' || sp.get('view') === 'agent') {
     goView('analytics');
+    const pid = sp.get('proposal_id') ? parseInt(sp.get('proposal_id')) : null;
+    const sid = sp.get('session_id') || '';
+    if (sid) agSelectSession(sid);
+    if (pid) openProposalArtifact(pid);
     return;
   }
   if (sp.get('view') === 'workbench') {
