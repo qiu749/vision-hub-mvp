@@ -35,6 +35,18 @@ _JOB_QUEUE: queue.Queue = queue.Queue(maxsize=16)
 _WORKER_STARTED = False
 _WORKER_LOCK = threading.Lock()
 _RECENT_DEBOUNCE: dict[str, float] = {}
+_PROPOSAL_EPOCH: dict[int, int] = {}
+
+
+def _bump_epoch(proposal_id: int) -> int:
+    with _WORKER_LOCK:
+        ep = _PROPOSAL_EPOCH.get(proposal_id, 0) + 1
+        _PROPOSAL_EPOCH[proposal_id] = ep
+        return ep
+
+
+def _is_stale(proposal_id: int, epoch: int) -> bool:
+    return _PROPOSAL_EPOCH.get(proposal_id, epoch) != epoch
 
 
 def _ensure_worker():
@@ -156,19 +168,19 @@ def _heuristic_route(intent: str, s0_stats: dict, media_kind: str) -> dict:
             "clarify_options": [],
         }
 
-    # Ambiguous case: vague intent on static image -> ask human with 3 clickable cards!
-    if not intent.strip() or (not want_led and not want_term and not want_surf and media_kind == "image"):
+    # Ambiguous case: vague/empty intent on static image OR non-LED PCB/terminal video -> ask human with 3 clickable cards!
+    if not intent.strip() and not is_dyn:
         return {
             "feasibility": "ambiguous",
             "scene_type": "terminal_wiring",
-            "confidence": 0.52,
-            "rationale": "收到静态样本图但检测意图较宽泛，请点击下方卡片确认本次要检测的目标类型：",
+            "confidence": 0.55,
+            "rationale": "检测到该素材为静态/未通电板卡画面（非通电跑马灯），且未填写具体检测意图，请点选下方卡片确认检测目标：",
             "alt_scene": "surface_defect",
             "preset_overrides": {},
             "risk_notes": "",
             "clarify_options": [
-                {"label": "端子防漏插与线序检测", "scene_type": "terminal_wiring", "desc": "自动预标插槽与线色，检查漏插与插序错色"},
-                {"label": "表面外观瑕疵 / 缺件检测", "scene_type": "surface_defect", "desc": "模板对齐差分检查划痕、污渍、丝印或元器件缺件"},
+                {"label": "端子防漏插与线序/接插件检测", "scene_type": "terminal_wiring", "desc": "自动预标各彩色/白色接插件端子槽位，检查漏插、错插与色序"},
+                {"label": "PCBA 表面外观 / 元器件缺件检测", "scene_type": "surface_defect", "desc": "模板对齐差分检查蜂鸣器/元器件漏装、硅胶垫贴附、划痕与污渍"},
                 {"label": "需要收集样本走 ONNX 深度学习", "scene_type": "need_training_data", "desc": "复杂微弱瑕疵，先建立 30 张良品数据收集与标注任务"},
             ],
         }
@@ -186,35 +198,41 @@ def _heuristic_route(intent: str, s0_stats: dict, media_kind: str) -> dict:
 
 
 async def _claude_multimodal_route(intent: str, s0_res: dict, memories: list[dict]) -> dict:
-    """S1 Multimodal Router using Claude Code SDK to inspect keyframes + S0 stats + factory memory."""
+    """S1 Multimodal Router using Claude Code SDK to inspect the 1-shot contact sheet + S0 stats."""
     caps = agent_runner.get_runtime_capabilities()
     if not HAS_CLAUDE_SDK or not caps.get("claude_installed"):
         raise RuntimeError("Claude Code 离线")
 
-    kf_lines = "\n".join(f"- {k['label']}: {k['local_path']}" for k in (s0_res.get("keyframes") or [])[:4])
-    mem_lines = "\n".join(f"- [{m['scope']}/{m.get('scene_type','all')}] {m['title']}: {m['content']}" for m in memories[:5]) or "暂无历史经验"
+    kfs = s0_res.get("keyframes") or []
+    sheet = kfs[0] if kfs else None
+    kf_line = f"- {sheet['label']}: {sheet['local_path']}" if sheet else "(无关键帧)"
+    mem_lines = "\n".join(f"- [{m['scope']}/{m.get('scene_type','all')}] {m['title']}: {m['content']}" for m in memories[:4]) or "暂无历史经验"
     prompt = (
-        f"请用 Read 工具查看以下关键帧（至少看前 2 张）：\n{kf_lines}\n\n"
-        f"S0 前置确定性统计特征：{json.dumps(s0_res.get('stats', {}), ensure_ascii=False)}\n"
+        f"请用 Read 工具仅查看这一张总览图：{kf_line}\n\n"
+        f"S0 前置统计特征：{json.dumps(s0_res.get('stats', {}), ensure_ascii=False)}\n"
         f"现场自然语言需求：{intent or '(未填写具体需求)'}\n"
         f"工厂历史工艺记忆：\n{mem_lines}\n\n"
-        "可选场景插件：\n"
-        "1. led_marquee: 动态跑马灯/数码管时序亮灭检测（可预设 disable_color_check, extra_px_thresh 等）\n"
-        "2. terminal_wiring: 端子防漏插/线束颜色插序检测\n"
-        "3. surface_defect: 外观划痕/脏污/缺件/丝印检测\n\n"
-        "请只返回一个合法 JSON 对象（不要 markdown 代码围栏以外的多余废话），包含字段：\n"
+        "判断规则（极其重要）：\n"
+        "- 只有画面中能**肉眼明确看到通电点亮的 LED 灯珠/数码管逐个亮灭**时，才选 `led_marquee`！\n"
+        "- 如果是未通电的绿色 PCB/PCBA 电路板、带红/白/黄/黑接插件或线束，即使视频有轻微抖动或移动，也**绝对不能选 `led_marquee`**！\n"
+        "- 可选场景插件：\n"
+        "  1. `led_marquee`: 通电跑马灯/数码管时序亮灭检测\n"
+        "  2. `terminal_wiring`: 端子/接插件防漏插、彩色线束插序检测\n"
+        "  3. `surface_defect`: PCBA 元器件缺件（如蜂鸣器漏装/导热垫/电容）、表面划痕脏污检测\n"
+        "- 若画面清晰看到接插件端子或 PCBA 缺件特征但需求未填写，可按最显著特征直接路由或返回 `ambiguous` 并给出具体针对画面的选项。\n\n"
+        "请只返回一个合法 JSON 对象（不要多余文字）：\n"
         '{"feasibility": "ready|ambiguous|need_training_data", "scene_type": "led_marquee|terminal_wiring|surface_defect", '
-        '"confidence": 0.92, "rationale": "2句以内中文选型理由", "alt_scene": "备选场景", '
-        '"preset_overrides": {}, "risk_notes": "1句以内风险提醒（如发现疑似坏样板/强反光务必指出）", '
+        '"confidence": 0.92, "rationale": "2句以内中文选型理由（描述你在画面中实际看到的产品特征）", "alt_scene": "备选场景", '
+        '"preset_overrides": {}, "risk_notes": "1句以内风险提醒（如肉眼发现样板本身存在缺件或差异务必指出）", '
         '"clarify_options": [{"label":"选项名","scene_type":"terminal_wiring","desc":"简短说明"}]}'
     )
     opts = ClaudeAgentOptions(
         cli_path=caps["claude_path"] or None,
-        system_prompt="你是工业视觉方案路由器。必须先用 Read 看关键帧，结合硬特征与需求输出精准路由 JSON。需求确实极度模糊时返回 ambiguous；微米级复杂瑕疵且样本不足时诚实返回 need_training_data。",
+        system_prompt="你是工业视觉方案路由器。调用 Read 一次看图后立即输出精准路由 JSON。严禁把未通电的 PCB/端子视频误判为跑马灯。",
         tools=["Read"],
         allowed_tools=["Read"],
         permission_mode="bypassPermissions",
-        max_turns=4,
+        max_turns=3,
     )
     saved_guard = os.environ.pop("CLAUDECODE", None)
     parts = []
@@ -259,8 +277,11 @@ def _draft_verify_and_self_fix(
     annotations: list[dict] | None = None,
     fp_media_path: str | None = None,
     use_vlm_ann: bool = True,
+    epoch: int = 0,
 ):
     """Execute S2 (Draft Build) -> S3 (Deterministic Verifier) -> S4 (Bounded Self-Fix, max 2 retries)."""
+    if epoch == 0:
+        epoch = _PROPOSAL_EPOCH.get(proposal_id, 0)
     t_budget_start = time.time()
     engine = get_scene(scene_type)
 
@@ -279,6 +300,8 @@ def _draft_verify_and_self_fix(
     cached_tmpl = None
 
     for attempt in range(1, 4):  # 1 initial + up to MAX_RETRY=2 bounded self-corrections
+        if _is_stale(proposal_id, epoch):
+            return
         if attempt > 1 and (time.time() - t_budget_start) > 90.0:
             _append_timeline(proposal_id, "self_fix", "有界自纠错保护", "done", "触发 90s 预算上限，保留最佳草案交人工审核")
             break
@@ -362,7 +385,7 @@ def _draft_verify_and_self_fix(
                 break
             _append_timeline(proposal_id, f"fix_{attempt}", f"自纠错调整 #{attempt}", "done", "；".join(adjusted))
 
-    if not best_state:
+    if not best_state or _is_stale(proposal_id, epoch):
         return
 
     # Persist completed draft into ai_proposals (S5 Ready for Human Approval!)
@@ -418,6 +441,7 @@ def _draft_verify_and_self_fix(
 
 
 def _execute_intake_pipeline(proposal_id: int, model_code: str, media_path: str, intent: str, forced_scene: str, fp_media_path: str, use_vlm: bool, s0_res: dict):
+    epoch = _bump_epoch(proposal_id)
     try:
         # S1: Route decision
         if forced_scene and forced_scene in ("led_marquee", "terminal_wiring", "surface_defect"):
@@ -438,11 +462,13 @@ def _execute_intake_pipeline(proposal_id: int, model_code: str, media_path: str,
             route_dec = None
             if use_vlm:
                 try:
-                    route_dec = asyncio.run(asyncio.wait_for(_claude_multimodal_route(intent, s0_res, memories), timeout=28.0))
+                    route_dec = asyncio.run(asyncio.wait_for(_claude_multimodal_route(intent, s0_res, memories), timeout=45.0))
                 except Exception:
                     route_dec = None
             if not route_dec:
                 route_dec = _heuristic_route(intent, s0_res.get("stats", {}), s0_res.get("media_kind", "video"))
+            if _is_stale(proposal_id, epoch):
+                return
             _append_timeline(
                 proposal_id, "route", "AI 多模态场景路由", "done",
                 f"{route_dec['scene_type']} (置信度 {int(float(route_dec.get('confidence', 0.9)) * 100)}%)",
@@ -514,6 +540,7 @@ def _execute_intake_pipeline(proposal_id: int, model_code: str, media_path: str,
             preset_overrides=route_dec.get("preset_overrides") or {},
             fp_media_path=fp_media_path or None,
             use_vlm_ann=use_vlm,
+            epoch=epoch,
         )
     except Exception as e:
         conn = db.get_conn()
@@ -615,8 +642,9 @@ def submit_intake(
     }
 
 
-def resolve_clarification(proposal_id: int, chosen_scene: str, use_vlm: bool = False) -> dict:
-    """Human clicked an ambiguity choice card -> resume S2 -> S4 immediately."""
+def resolve_clarification(proposal_id: int, chosen_scene: str, use_vlm: bool = True) -> dict:
+    """Human clicked an ambiguity choice card or switched route -> cancel stale job & resume S2 -> S4."""
+    epoch = _bump_epoch(proposal_id)
     prop = agent_runner.get_proposal(proposal_id)
     if not prop:
         raise ValueError("提案不存在")
@@ -639,6 +667,7 @@ def resolve_clarification(proposal_id: int, chosen_scene: str, use_vlm: bool = F
         media_path=prop["media_path"],
         intent=prop["input_intent"],
         use_vlm_ann=use_vlm,
+        epoch=epoch,
     )
     return agent_runner.get_proposal(proposal_id)
 

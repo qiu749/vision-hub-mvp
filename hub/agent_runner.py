@@ -1123,11 +1123,26 @@ def _row_to_proposal(r) -> dict:
     mp = d.get("media_path") or ""
     d["media_url"] = ""
     if mp and os.path.isfile(mp):
-        norm_storage = os.path.normpath(db.STORAGE_DIR)
-        norm_mp = os.path.normpath(mp)
-        if norm_mp.startswith(norm_storage):
-            rel = os.path.relpath(norm_mp, norm_storage).replace("\\", "/")
-            d["media_url"] = f"/api/files/{rel}"
+        ext = os.path.splitext(mp)[1].lower()
+        if ext in (".jpg", ".jpeg", ".png", ".bmp", ".webp"):
+            norm_storage = os.path.normpath(db.STORAGE_DIR)
+            norm_mp = os.path.normpath(mp)
+            if norm_mp.startswith(norm_storage):
+                rel = os.path.relpath(norm_mp, norm_storage).replace("\\", "/")
+                d["media_url"] = f"/api/files/{rel}"
+        elif sc in ("terminal_wiring", "surface_defect"):
+            # Extract & cache a crisp reference frame JPG so HTML5 Canvas ROI Studio can render video-based proposals!
+            ref_rel = f"previews/CANVAS_REF_p{d['id']}.jpg"
+            ref_full = os.path.join(db.STORAGE_DIR, ref_rel)
+            if not os.path.isfile(ref_full):
+                try:
+                    from core.scenes.terminal_wiring import _load_single_frame
+                    frm = _load_single_frame(mp, max_w=720)
+                    cv2.imwrite(ref_full, frm, [cv2.IMWRITE_JPEG_QUALITY, 90])
+                except Exception:
+                    pass
+            if os.path.isfile(ref_full):
+                d["media_url"] = f"/api/files/{ref_rel}"
     return d
 
 

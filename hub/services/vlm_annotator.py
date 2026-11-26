@@ -128,7 +128,7 @@ async def _claude_vlm_boxes(image_path: str, scene_type: str, intent: str) -> li
     return json.loads(m.group(0))
 
 
-def pre_annotate_image(media_path: str, scene_type: str = "terminal_wiring", intent: str = "", use_vlm: bool = True, timeout_s: float = 22.0) -> dict:
+def pre_annotate_image(media_path: str, scene_type: str = "terminal_wiring", intent: str = "", use_vlm: bool = True, timeout_s: float = 38.0) -> dict:
     """
     Hybrid VLM + OpenCV pre-annotation with strict clamping and guaranteed non-failing fallback.
     """

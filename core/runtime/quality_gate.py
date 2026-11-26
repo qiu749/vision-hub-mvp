@@ -179,21 +179,49 @@ def check_media_intake(filepath: str, keyframe_dir: str = "", prefix: str = "kf"
     if avg_jitter > 26.0:
         issues.append(f"机位剧烈晃动（边缘抖动均值 {avg_jitter:.1f}），请固定三脚架或工装支架后重采")
 
-    # Extract 4-5 representative keyframes for multimodal routing
+    # Extract 3-panel contact sheet (1 Read call for VLM!) + representative keyframes
     kfs = []
+    sheet_path = ""
     if keyframe_dir:
+        f0 = sampled[0][1]
+        fmid = sampled[len(sampled) // 2][1]
+        fdiff = cv2.addWeighted(bg_min, 0.5, vfull, 1.2, 0) if bg_mean > 25 else vfull
         pick_specs = [
-            ("首帧/基准帧", sampled[0][1]),
-            ("全亮合成预览 (vfull)", cv2.addWeighted(bg_min, 0.5, vfull, 1.2, 0) if bg_mean > 25 else vfull),
-            ("前段典型帧", sampled[len(sampled) // 4][1]),
-            ("中段典型帧", sampled[len(sampled) // 2][1]),
-            ("后段典型帧", sampled[(len(sampled) * 3) // 4][1]),
+            ("首帧/基准帧", f0),
+            ("全亮合成预览 (vfull)", fdiff),
+            ("中段典型帧", fmid),
         ]
+        # Build single compact horizontal contact sheet so multimodal VLM only needs 1 Read (<8s)
+        panels = []
+        th_p = 280
+        for lbl, kimg in pick_specs:
+            tw_p = max(1, int(kimg.shape[1] * th_p / max(1, kimg.shape[0])))
+            p = cv2.resize(kimg, (tw_p, th_p), interpolation=cv2.INTER_AREA)
+            cv2.rectangle(p, (0, 0), (tw_p, 24), (15, 20, 32), -1)
+            cv2.putText(p, lbl.encode("ascii", "ignore").decode() or "FRAME", (8, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (230, 240, 255), 1, cv2.LINE_AA)
+            panels.append(p)
+        sheet = np.hstack(panels)
+        sheet_fn = f"{prefix}_sheet.jpg"
+        sheet_path = os.path.join(keyframe_dir, sheet_fn)
+        cv2.imwrite(sheet_path, sheet, [cv2.IMWRITE_JPEG_QUALITY, 84])
+        kfs.append({"label": "三联关键帧总览 (首帧|差分|中帧)", "local_path": sheet_path, "filename": sheet_fn})
         for k_i, (lbl, kimg) in enumerate(pick_specs):
             fn = f"{prefix}_kf{k_i}.jpg"
             fp = os.path.join(keyframe_dir, fn)
             cv2.imwrite(fp, kimg, [cv2.IMWRITE_JPEG_QUALITY, 85])
             kfs.append({"label": lbl, "local_path": fp, "filename": fn})
+
+    # Distinguish true stationary LED marquee blinking from global board/hand motion or exposure flicker
+    frame_area = max(1, imgs.shape[1] * imgs.shape[2])
+    vfull_active_ratio = round(vfull_active_px / float(frame_area), 4)
+    vmax = np.max(imgs, axis=0)
+    bright_led_px = int(((vfull.max(axis=2) > 75) & (vmax.max(axis=2) > 195)).sum())
+    is_led_like = (
+        transitions >= 4
+        and avg_jitter < 3.0
+        and (0.0004 <= vfull_active_ratio <= 0.30)
+        and bright_led_px >= 60
+    )
 
     return {
         "ok": len(issues) == 0,
@@ -212,9 +240,12 @@ def check_media_intake(filepath: str, keyframe_dir: str = "", prefix: str = "kf"
             "blur_var": round(mid_blur, 1),
             "avg_jitter": round(avg_jitter, 1),
             "vfull_active_px": vfull_active_px,
+            "vfull_active_ratio": vfull_active_ratio,
+            "bright_led_px": bright_led_px,
             "vfull_max_diff": round(vfull_max, 1),
             "estimated_transitions": transitions,
-            "is_dynamic_video": transitions >= 4 and vfull_active_px >= 80,
+            "is_dynamic_video": is_led_like,
+            "has_board_motion": avg_jitter >= 2.5 or vfull_active_ratio > 0.30,
         },
         "keyframes": kfs,
     }

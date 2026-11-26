@@ -2029,16 +2029,16 @@ async def api_intake_submit(
 @app.post("/api/proposals/{proposal_id}/clarify")
 async def api_clarify_proposal(proposal_id: int, req: ClarifyProposalReq):
     try:
-        return await asyncio.to_thread(solution_router.resolve_clarification, proposal_id, req.scene_type.strip(), False)
+        return await asyncio.to_thread(solution_router.resolve_clarification, proposal_id, req.scene_type.strip(), True)
     except Exception as e:
         raise HTTPException(400, str(e))
 
 
 @app.post("/api/proposals/{proposal_id}/override_route")
 async def api_override_proposal_route(proposal_id: int, req: ClarifyProposalReq):
-    """Switch scene route (e.g. surface_defect <-> terminal_wiring) and re-run S2->S4."""
+    """Switch scene route (e.g. surface_defect <-> terminal_wiring) and re-run S2->S4 with VLM pre-annotation."""
     try:
-        return await asyncio.to_thread(solution_router.resolve_clarification, proposal_id, req.scene_type.strip(), False)
+        return await asyncio.to_thread(solution_router.resolve_clarification, proposal_id, req.scene_type.strip(), True)
     except Exception as e:
         raise HTTPException(400, str(e))
 

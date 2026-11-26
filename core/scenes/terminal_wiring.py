@@ -136,28 +136,45 @@ def _align_to_reference(ref_bgr: np.ndarray, cur_bgr: np.ndarray) -> tuple[np.nd
     return cur_bgr, 0.0, round(max(0.0, corr_raw), 4)
 
 
-def auto_propose_terminal_slots(bgr: np.ndarray, max_slots: int = 8) -> list[dict]:
-    """OpenCV fallback slot detector when VLM is offline: finds vibrant/distinct vertical wire regions."""
+def auto_propose_terminal_slots(bgr: np.ndarray, max_slots: int = 12) -> list[dict]:
+    """
+    OpenCV fallback connector/wire slot detector when VLM is offline:
+    - Excludes dark green PCB solder-mask so we never box the entire circuit board!
+    - Detects colorful wire harnesses / red / yellow / orange / blue / white PCB terminal headers.
+    """
     H, W = bgr.shape[:2]
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    # Candidate wire pixels: either saturated colored insulation or dark wires against light housing
-    sat_mask = (hsv[:, :, 1] > 55).astype(np.uint8) * 255
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-    sat_mask = cv2.morphologyEx(sat_mask, cv2.MORPH_CLOSE, kernel)
-    cnts, _ = cv2.findContours(sat_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    h_ch, s_ch, v_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
 
-    min_area = max(180, int(H * W * 0.003))
+    # Exclude dark green PCB solder-mask (H in [36..95] and V < 155)
+    is_green_pcb = (h_ch >= 36) & (h_ch <= 95) & (v_ch < 155)
+    # 1) Vibrant non-PCB-green connectors/wires (red, orange, yellow, blue, bright green wire)
+    color_mask = ((s_ch > 68) & (v_ch > 75) & (~is_green_pcb)).astype(np.uint8) * 255
+    # 2) Bright white/cream plastic headers sitting on a dark PCB (high local contrast)
+    pcb_region = cv2.dilate(is_green_pcb.astype(np.uint8) * 255, np.ones((25, 25), np.uint8))
+    white_hdr = ((s_ch < 48) & (v_ch > 175) & (pcb_region > 0)).astype(np.uint8) * 255
+
+    k_small = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    color_mask = cv2.morphologyEx(color_mask, cv2.MORPH_CLOSE, k_small)
+    white_hdr = cv2.morphologyEx(white_hdr, cv2.MORPH_OPEN, k_small)
+    comb = cv2.bitwise_or(color_mask, white_hdr)
+
+    cnts, _ = cv2.findContours(comb, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    min_area = max(90, int(H * W * 0.0005))
+    max_box_area = int(H * W * 0.12)
     cands = []
     for c in cnts:
         area = cv2.contourArea(c)
         if area < min_area:
             continue
         x, y, bw, bh = cv2.boundingRect(c)
-        if bw > W * 0.65 and bh > H * 0.65:
+        if bw * bh > max_box_area or bw > W * 0.45 or bh > H * 0.45:
+            continue
+        if max(bw, bh) / max(1.0, min(bw, bh)) > 7.5:
             continue
         cands.append((x, y, x + bw, y + bh, area))
 
-    cands.sort(key=lambda b: b[0])  # Left-to-right terminal pin order
+    cands.sort(key=lambda b: (b[1] // max(1, H // 4), b[0]))  # Top-to-bottom row, then left-to-right
     slots = []
     for idx, (x1, y1, x2, y2, _) in enumerate(cands[:max_slots], start=1):
         cname, _ = _classify_wire_color_bgr(bgr[y1:y2, x1:x2])
