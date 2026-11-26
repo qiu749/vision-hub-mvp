@@ -228,9 +228,13 @@ async def _claude_multimodal_route(intent: str, s0_res: dict, memories: list[dic
     )
     opts = ClaudeAgentOptions(
         cli_path=caps["claude_path"] or None,
+        cwd=db.STORAGE_DIR,
+        setting_sources=[],
+        strict_mcp_config=True,
         system_prompt="你是工业视觉方案路由器。调用 Read 一次看图后立即输出精准路由 JSON。严禁把未通电的 PCB/端子视频误判为跑马灯。",
         tools=["Read"],
         allowed_tools=["Read"],
+        disallowed_tools=["Bash", "Glob", "Grep", "Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch", "Agent", "Skill"],
         permission_mode="bypassPermissions",
         max_turns=3,
     )

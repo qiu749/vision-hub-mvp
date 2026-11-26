@@ -92,6 +92,7 @@
     destroy() {
       if (this._boundMove) window.removeEventListener('mousemove', this._boundMove);
       if (this._boundUp) window.removeEventListener('mouseup', this._boundUp);
+      if (this._ro) { try { this._ro.disconnect(); } catch (e) {} this._ro = null; }
     }
 
     _loadImage() {
@@ -122,11 +123,26 @@
     _setupCanvas(cw, ch) {
       this.coordW = cw;
       this.coordH = ch;
-      const maxDispW = Math.max(300, (this.container.clientWidth || 440) - 4);
+      const stageEl = this.container.querySelector('.roi-stage');
+      const availW = (stageEl && stageEl.clientWidth) || this.container.clientWidth || 380;
+      const maxDispW = Math.max(260, availW - 6);
       const dispScale = Math.min(1.0, maxDispW / Math.max(1, cw));
       this.scale = dispScale;
       this.canvas.width = Math.round(cw * dispScale);
       this.canvas.height = Math.round(ch * dispScale);
+      if (!this._ro && typeof ResizeObserver !== 'undefined' && stageEl) {
+        this._ro = new ResizeObserver(() => {
+          const nw = Math.max(260, (stageEl.clientWidth || 380) - 6);
+          const ns = Math.min(1.0, nw / Math.max(1, this.coordW));
+          if (Math.abs(ns - this.scale) > 0.01) {
+            this.scale = ns;
+            this.canvas.width = Math.round(this.coordW * ns);
+            this.canvas.height = Math.round(this.coordH * ns);
+            this.draw();
+          }
+        });
+        this._ro.observe(stageEl);
+      }
     }
 
     setBoxes(boxes) {
@@ -296,9 +312,11 @@
         ctx.fillRect(rx, ry, rw, rh);
         ctx.strokeRect(rx, ry, rw, rh);
 
-        const tag = this.sceneType === 'terminal_wiring' && b.expected_color && b.expected_color !== 'other'
-          ? `${b.label || b.id} (${b.expected_color})`
-          : (b.label || b.id);
+        const baseLbl = b.label || b.id;
+        const alreadyHasColor = b.expected_color && (baseLbl.includes(b.expected_color) || baseLbl.includes('('));
+        const tag = (this.sceneType === 'terminal_wiring' && b.expected_color && b.expected_color !== 'other' && !alreadyHasColor)
+          ? `${baseLbl} (${b.expected_color})`
+          : baseLbl;
         ctx.font = '600 11px -apple-system, sans-serif';
         const tw = ctx.measureText(tag).width + 10;
         const ty = Math.max(16, ry);

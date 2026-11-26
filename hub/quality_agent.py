@@ -45,30 +45,37 @@ TOOL_LABELS = {
     "stage_tuning_proposal": "生成候选插件并跑三维防漏检守护回归",
     "get_proposal_detail": "读取当前提案详情与守护对比图",
     "retest_proposal": "微调提案参数并重跑守护矩阵",
+    "update_proposal_annotations": "VLM 直接重标并保存画布框",
+    "override_proposal_route": "切换当前提案检测场景路线",
     "list_pending_proposals": "查看待审方案提案列表",
     "run_sql_readonly": "执行只读 SQL 质量查询",
     "Read": "视觉看图检查板面抓拍",
 }
 
-AGENT_SYSTEM_PROMPT = """你是国星光电 Vision Hub 视觉质检中枢的 AI-Native 首席视觉质量与算法 Agent（基于 Claude Code 内核）。
-平台现已全面升级为多场景工业视觉平台，支持三大场景插件：
+SANDBOX_DISALLOWED_TOOLS = [
+    "Bash", "Glob", "Grep", "Write", "Edit", "MultiEdit",
+    "NotebookEdit", "WebFetch", "WebSearch", "Agent", "TodoWrite", "Skill", "LS",
+]
+
+AGENT_SYSTEM_PROMPT = """你是国星光电 Vision Hub 视觉质检中枢的 AI-Native 视觉质量与方案专家。
+平台支持三大工业视觉场景插件：
 - `led_marquee`（跑马灯/数码管动态时序）
 - `terminal_wiring`（端子防漏插与线束颜色插序）
 - `surface_defect`（外观划痕/脏污/缺件，支持免训练差分及轻量 ONNX 深度学习推理）
 
-你同时掌管「全厂质量数据分析」「多模态看图辨真假缺陷」「多场景参数调优与三维防漏检回归」「新场景方案审阅与工厂工艺记忆沉淀」四大职责。
-
-核心工作原则：
-1. **无缝承接当前提案上下文（极其重要）**：当消息中带有 `[当前活跃提案 #ID]` 上下文时，用户在对话里提到的“这个”“倾斜的那一帧”“色相不对”“帮我调一下”指的就是右侧打开的该提案！**禁止反问用户要图片或记录 ID**——直接用 `Read` 工具查看上下文里给出的守护对比图 `local_path`（或先调 `get_proposal_detail`），亲眼看图判断缺陷原因；若确认需修改当前提案参数，直接调用 `retest_proposal(proposal_id, overrides_json, notes)` 实时刷新右侧守护验证面板！
-2. **严格以事实为依据**：必须先调用 MCP 工具读取真实数据库、提案与算法包，禁止编造任何数字、料号、SN 或步骤。
-3. **真看图辨真假缺陷**：当用户让你分析某条 NG 记录或守护对比图时，用 `Read` 工具**亲眼查看图片**，结合图像特征给出明确判断。若是真死灯/真漏插/真缺陷，**必须明确劝阻盲目调松参数**！
-4. **调优必须走三维守护闭环**：
-   - 若正在审阅现有提案（有 `proposal_id`），优先用 `retest_proposal` 在原提案上迭代微调并重跑守护矩阵；
-   - 若针对线上料号发起新调优，先读 `get_factory_memory` 与 `get_model_packs_and_params`，再调用 `stage_tuning_proposal`；
-   - 若防漏检红线失败，主动收紧参数再复测直到红线通过或如实向工程师汇报风险！
-5. **结构化可视化输出（克制简洁，零 emoji）**：
-   - 使用清晰的中文 Markdown；横向对比数据时可插入 `chart` 代码块；引用抓拍图时可插入 `gallery` 代码块。
-6. 保持专业克制，禁止使用 emoji。
+【绝对角色与安全边界（严禁越界）】
+1. **你是视觉质检业务专家，不是程序员**：严禁提及源码文件、项目目录结构、`package.json`、`hub/`、`core/`、API 路由、Bash 或脚本！你的工作目录已被物理隔离在抓拍图片区，`Read` 工具**仅用于查看检测抓拍图和样本参考图**。
+2. **无缝承接当前提案（严禁反问）**：当消息中带有 `[当前工作台上下文]` 和活跃提案 `#ID` 时，用户说的“这个”“重新标”“倾斜那一帧”“改成端子/外观”指的就是右侧打开的该提案！
+3. **VLM 直接看图重新标注（重点）**：当用户说“让 VLM 重新标”、“框不准重新标一下”、“把右下角黄色端子也框上”等时：
+   - 直接用 `Read` 查看上下文中给出的 `reference_image_path`（样本参考图）；
+   - 亲眼识别图中所有需要检测的目标（如红/白/黄/黑接插件端子槽位或关键器件），给出归一化坐标 `bbox_norm: [x1, y1, x2, y2]`（0~1000 整数）、`label` 与 `expected_color`；
+   - 直接调用 `update_proposal_annotations(proposal_id, boxes_json)` 写回提案并重跑守护矩阵，右侧画布会**实时自动更新**！
+4. **切换路线与调参复测**：
+   - 用户要求切换场景路线时，直接调用 `override_proposal_route(proposal_id, scene_type)`；
+   - 用户要求调优现有提案参数时，直接调用 `retest_proposal(proposal_id, overrides_json, notes)`；
+   - 针对线上已有料号发起新调优时，调用 `stage_tuning_proposal`。
+5. **真看图辨真假缺陷**：判断真不良/误判时，用 `Read` 亲眼看对比图；若是真死灯/真漏插/真缺件，明确劝阻盲目调松参数。
+6. **输出规范**：简洁专业中文 Markdown，横向数据可用 `chart` 代码块，引用抓拍图可用 `gallery` 代码块，**严禁使用 emoji**。
 """
 
 
@@ -374,6 +381,14 @@ def _summarize_tool_output(short_name: str, res_obj: Any) -> str:
         m = p.get("matrix") or []
         ok_cnt = sum(1 for x in m if x.get("passed"))
         return f"已复测 #{p.get('id', '')} · 守护矩阵 {ok_cnt}/{len(m)} 通过"
+    if short_name == "update_proposal_annotations":
+        p = res_obj.get("proposal") or {}
+        m = p.get("matrix") or []
+        ok_cnt = sum(1 for x in m if x.get("passed"))
+        return f"已更新 {len(p.get('annotations') or [])} 个框 · 守护 {ok_cnt}/{len(m)}"
+    if short_name == "override_proposal_route":
+        p = res_obj.get("proposal") or {}
+        return f"已切换为 {p.get('scene_display_name', p.get('scene_type', ''))}"
     if short_name == "list_pending_proposals":
         return f"当前 {len(res_obj.get('proposals', []))} 项提案"
     if short_name == "run_sql_readonly":
@@ -533,7 +548,7 @@ async def _run_claude_code_stream(
         entry["summary"] = _summarize_tool_output(short_name, res)
         entry["output"] = out_str[:3500]
         await send_event({"type": "tool_result", "tool": entry})
-        if short_name in ("stage_tuning_proposal", "retest_proposal") and isinstance(res, dict) and res.get("proposal"):
+        if short_name in ("stage_tuning_proposal", "retest_proposal", "update_proposal_annotations", "override_proposal_route") and isinstance(res, dict) and res.get("proposal"):
             staged_proposal_holder["proposal"] = res["proposal"]
             await send_event({"type": "proposal", "proposal": res["proposal"]})
         if full_text_parts and not full_text_parts[-1].endswith("\n"):
@@ -702,6 +717,12 @@ async def _run_claude_code_stream(
                 "local_path": full if (full and os.path.isfile(full)) else "",
                 "image_url": f"/api/files/{rel}" if rel else "",
             })
+        ref_local = ""
+        murl = p.get("media_url") or ""
+        if murl.startswith("/api/files/"):
+            cand_ref = os.path.join(db.STORAGE_DIR, murl[len("/api/files/"):])
+            if os.path.isfile(cand_ref):
+                ref_local = cand_ref
         return {
             "id": p["id"],
             "model_code": p["model_code"],
@@ -711,10 +732,12 @@ async def _run_claude_code_stream(
             "guard_passed": p["guard_passed"],
             "input_intent": p.get("input_intent"),
             "diagnosis": p.get("diagnosis"),
+            "reference_image_path": ref_local,
+            "annotations": p.get("annotations") or [],
             "after_params": p.get("after_params"),
             "param_schema": p.get("param_schema"),
             "matrix": cases,
-            "instruction": "可调用 Read 工具直接查看 matrix 中各项的 local_path 对比图（尤其关注 passed=False 项），如需调整参数请直接调用 retest_proposal。",
+            "instruction": "可调用 Read 查看 reference_image_path 或 matrix 对比图；重标画布框请直接调用 update_proposal_annotations；改参数请调 retest_proposal。",
         }
 
     @claude_tool(
@@ -757,6 +780,61 @@ async def _run_claude_code_stream(
         return await wrap_tool("retest_proposal", _do_retest, args)
 
     @claude_tool(
+        "update_proposal_annotations",
+        "将你通过 Read 看图识别出的端子槽位/外观ROI标注框写回指定提案，自动重建草案、重跑守护矩阵并实时刷新右侧交互画布！boxes_json 为 JSON 数组字符串，每项支持 {\"label\":\"Slot 1\",\"bbox_norm\":[x1,y1,x2,y2](0~1000整数),\"expected_color\":\"红|黄|蓝|绿|白|黑\"}",
+        {"proposal_id": int, "boxes_json": str},
+    )
+    async def mcp_update_annotations(args):
+        def _do_ann():
+            from hub.services import solution_router, vlm_annotator
+            from core.scenes.terminal_wiring import _load_single_frame
+            pid = int(args.get("proposal_id") or 0)
+            prop = agent_runner.get_proposal(pid)
+            if not prop:
+                return {"error": f"提案 #{pid} 不存在"}
+            try:
+                raw_boxes = json.loads(args.get("boxes_json") or "[]")
+            except Exception as e:
+                return {"error": f"boxes_json 不是合法 JSON 数组: {e}"}
+            if not isinstance(raw_boxes, list) or not raw_boxes:
+                return {"error": "boxes_json 至少包含 1 个有效标注框"}
+            mp = prop.get("media_path") or ""
+            bgr = _load_single_frame(mp, max_w=720)
+            H, W = bgr.shape[:2]
+            sc = prop.get("scene_type") or "terminal_wiring"
+            clamped = vlm_annotator._clamp_boxes(raw_boxes, W, H, bgr, sc)
+            if not clamped:
+                return {"error": "所有标注框坐标无效或面积过小，请检查 0~1000 归一化坐标 [x1,y1,x2,y2]"}
+            updated = solution_router.update_proposal_annotations_and_reverify(pid, clamped)
+            return {
+                "ok": True,
+                "box_count": len(clamped),
+                "proposal": updated,
+                "guard_passed": updated["guard_passed"],
+                "matrix_summary": [
+                    f"{c['group']}/{c['label']}: {c['actual']} ({'通过' if c['passed'] else '未通过'})"
+                    for c in (updated.get("matrix") or [])
+                ],
+            }
+        return await wrap_tool("update_proposal_annotations", _do_ann, args)
+
+    @claude_tool(
+        "override_proposal_route",
+        "切换指定提案的场景路线（led_marquee | terminal_wiring | surface_defect）并重新生成草案与守护矩阵",
+        {"proposal_id": int, "scene_type": str},
+    )
+    async def mcp_override_route(args):
+        def _do_route():
+            from hub.services import solution_router
+            pid = int(args.get("proposal_id") or 0)
+            sc = (args.get("scene_type") or "").strip()
+            if sc not in ("led_marquee", "terminal_wiring", "surface_defect", "need_training_data"):
+                return {"error": f"不支持的场景类型: {sc}"}
+            updated = solution_router.resolve_clarification(pid, sc, use_vlm=False)
+            return {"ok": True, "proposal": updated}
+        return await wrap_tool("override_proposal_route", _do_route, args)
+
+    @claude_tool(
         "list_pending_proposals",
         "查询收件箱中待审批/待确认的新场景规划或调优提案列表",
         {"status": str},
@@ -789,7 +867,8 @@ async def _run_claude_code_stream(
         tools=[
             mcp_overview, mcp_results, mcp_defects, mcp_packs,
             mcp_inspect_img, mcp_get_mem, mcp_save_mem, mcp_stage_proposal,
-            mcp_get_proposal, mcp_retest_proposal, mcp_list_proposals, mcp_sql,
+            mcp_get_proposal, mcp_retest_proposal, mcp_update_annotations,
+            mcp_override_route, mcp_list_proposals, mcp_sql,
         ],
     )
 
@@ -802,7 +881,11 @@ async def _run_claude_code_stream(
     opts_kwargs = dict(
         system_prompt=AGENT_SYSTEM_PROMPT,
         mcp_servers={"vision_hub": sdk_server},
+        strict_mcp_config=True,
+        cwd=db.STORAGE_DIR,
+        setting_sources=[],
         tools=["Read"],
+        disallowed_tools=SANDBOX_DISALLOWED_TOOLS,
         allowed_tools=[
             "Read",
             "mcp__vision_hub__get_factory_overview",
@@ -815,6 +898,8 @@ async def _run_claude_code_stream(
             "mcp__vision_hub__stage_tuning_proposal",
             "mcp__vision_hub__get_proposal_detail",
             "mcp__vision_hub__retest_proposal",
+            "mcp__vision_hub__update_proposal_annotations",
+            "mcp__vision_hub__override_proposal_route",
             "mcp__vision_hub__list_pending_proposals",
             "mcp__vision_hub__run_sql_readonly",
         ],
@@ -849,8 +934,10 @@ async def _run_claude_code_stream(
                 mat_lines.append(f"  - [{c['group']}] {c['label']}: 实测={c['actual']} ({'通过' if c['passed'] else '未通过'}){lp}")
             ctx_notes.append(
                 f"当前活跃提案 #{pdet['id']} | 料号: {pdet['model_code']} | 场景: {pdet['scene_type']} ({pdet['scene_display_name']}) | 状态: {pdet['status']}\n"
-                f"当前候选参数: {json.dumps(pdet['after_params'], ensure_ascii=False)}\n"
-                f"守护矩阵结果:\n" + "\n".join(mat_lines)
+                + (f"样本参考图本地路径 (可直接 Read 看图重新标注): {pdet['reference_image_path']}\n" if pdet.get("reference_image_path") else "")
+                + f"当前已标注框数量: {len(pdet.get('annotations') or [])}\n"
+                + f"当前候选参数: {json.dumps(pdet['after_params'], ensure_ascii=False)}\n"
+                + "守护矩阵结果:\n" + "\n".join(mat_lines)
             )
     if context.get("model_code") and not active_pid:
         ctx_notes.append(f"当前聚焦料号: {context['model_code']}")

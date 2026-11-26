@@ -99,9 +99,13 @@ async def _claude_vlm_boxes(image_path: str, scene_type: str, intent: str) -> li
     )
     opts = ClaudeAgentOptions(
         cli_path=caps["claude_path"] or None,
+        cwd=db.STORAGE_DIR,
+        setting_sources=[],
+        strict_mcp_config=True,
         system_prompt="你是工业视觉预标注助手。严格调用 Read 查看图片后仅输出合法 JSON 数组。",
         tools=["Read"],
         allowed_tools=["Read"],
+        disallowed_tools=["Bash", "Glob", "Grep", "Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch", "Agent", "Skill"],
         permission_mode="bypassPermissions",
         max_turns=3,
     )
