@@ -204,6 +204,11 @@ def init_db():
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS maskflow_training_state (
+            job_id INTEGER PRIMARY KEY REFERENCES training_jobs(id),
+            job_json TEXT NOT NULL
+        );
         """
     )
 
@@ -228,6 +233,7 @@ def init_db():
     _ensure_column(conn, "ai_proposals", "annotations_json", "TEXT DEFAULT '[]'")
     _ensure_column(conn, "ai_proposals", "clarify_options_json", "TEXT DEFAULT '[]'")
     _ensure_column(conn, "ai_proposals", "timeline_json", "TEXT DEFAULT '[]'")
+    _ensure_column(conn, "training_jobs", "proposal_id", "INTEGER DEFAULT NULL")
 
     conn.commit()
     conn.close()

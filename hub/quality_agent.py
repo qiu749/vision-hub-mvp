@@ -47,6 +47,10 @@ TOOL_LABELS = {
     "retest_proposal": "微调提案参数并重跑守护矩阵",
     "update_proposal_annotations": "VLM 直接重标并保存画布框",
     "override_proposal_route": "切换当前提案检测场景路线",
+    "start_maskflow_training": "发起深度学习试标与训练",
+    "get_maskflow_status": "查询深度学习试标与训练进度",
+    "refine_maskflow_pilot": "改写 SAM3 提示词并重跑试标",
+    "confirm_pilot_and_batch": "确认试标并放行批量标注",
     "list_pending_proposals": "查看待审方案提案列表",
     "run_sql_readonly": "执行只读 SQL 质量查询",
     "Read": "视觉看图检查板面抓拍",
@@ -70,9 +74,14 @@ AGENT_SYSTEM_PROMPT = """你是国星光电 Vision Hub 视觉质检中枢的 AI-
    - 直接用 `Read` 查看上下文中给出的 `reference_image_path`（样本参考图）；
    - 亲眼识别图中所有需要检测的目标（如红/白/黄/黑接插件端子槽位或关键器件），给出归一化坐标 `bbox_norm: [x1, y1, x2, y2]`（0~1000 整数）、`label` 与 `expected_color`；
    - 直接调用 `update_proposal_annotations(proposal_id, boxes_json)` 写回提案并重跑守护矩阵，右侧画布会**实时自动更新**！
-4. **切换路线与调参复测**：
+4. **切换路线、深度学习试标调词与调参复测**：
    - 用户要求切换场景路线时，直接调用 `override_proposal_route(proposal_id, scene_type)`；
-   - 用户要求调优现有提案参数时，直接调用 `retest_proposal(proposal_id, overrides_json, notes)`；
+   - 用户要求升级深度学习训练（或 SAM3 试标不准）时：
+     * 用 `start_maskflow_training` 启动 1 张试标校准（只传中文目标，自动转英文视觉词）；
+     * 用 `get_maskflow_status` 查看试标图路径与进度，用 `Read` 亲眼查看 `pilot_preview_local` 试标叠加图；
+     * 若用户反馈漏标或把贴纸误标，调用 `refine_maskflow_pilot` 改写更具象的英文视觉词并仅重跑第 1 张（**最多 2 轮**；达到 2 轮上限或同色相近器件纯文本分不开时，诚实止损并引导点击 MaskFlow 链接用左/右键点选精标）；
+     * 用户确认试标满意时调用 `confirm_pilot_and_batch` 放行全量批量标注；训练完成后会自动拉回 ONNX 成包并回推提案待审批！
+   - 用户要求调优现有提案参数（含计数模式 `expected_counts` / 置信度）时，直接调用 `retest_proposal(proposal_id, overrides_json, notes)`；
    - 针对线上已有料号发起新调优时，调用 `stage_tuning_proposal`。
 5. **真看图辨真假缺陷**：判断真不良/误判时，用 `Read` 亲眼看对比图；若是真死灯/真漏插/真缺件，明确劝阻盲目调松参数。
 6. **输出规范**：简洁专业中文 Markdown，横向数据可用 `chart` 代码块，引用抓拍图可用 `gallery` 代码块，**严禁使用 emoji**。
@@ -389,6 +398,9 @@ def _summarize_tool_output(short_name: str, res_obj: Any) -> str:
     if short_name == "override_proposal_route":
         p = res_obj.get("proposal") or {}
         return f"已切换为 {p.get('scene_display_name', p.get('scene_type', ''))}"
+    if short_name in ("start_maskflow_training", "get_maskflow_status", "refine_maskflow_pilot", "confirm_pilot_and_batch"):
+        j = res_obj.get("job") or res_obj
+        return f"任务 #{j.get('id', '')} · {j.get('stage_label', j.get('status', ''))}"
     if short_name == "list_pending_proposals":
         return f"当前 {len(res_obj.get('proposals', []))} 项提案"
     if short_name == "run_sql_readonly":
@@ -548,7 +560,10 @@ async def _run_claude_code_stream(
         entry["summary"] = _summarize_tool_output(short_name, res)
         entry["output"] = out_str[:3500]
         await send_event({"type": "tool_result", "tool": entry})
-        if short_name in ("stage_tuning_proposal", "retest_proposal", "update_proposal_annotations", "override_proposal_route") and isinstance(res, dict) and res.get("proposal"):
+        if short_name in (
+            "stage_tuning_proposal", "retest_proposal", "update_proposal_annotations", "override_proposal_route",
+            "start_maskflow_training", "refine_maskflow_pilot", "confirm_pilot_and_batch",
+        ) and isinstance(res, dict) and res.get("proposal"):
             staged_proposal_holder["proposal"] = res["proposal"]
             await send_event({"type": "proposal", "proposal": res["proposal"]})
         if full_text_parts and not full_text_parts[-1].endswith("\n"):
@@ -835,6 +850,77 @@ async def _run_claude_code_stream(
         return await wrap_tool("override_proposal_route", _do_route, args)
 
     @claude_tool(
+        "start_maskflow_training",
+        "为当前提案发起 MaskFlow (SAM3+YOLO11) 深度学习训练任务（默认先 1 张试标校准）。chinese_labels 可直接传中文目标名（逗号或换行分隔，如 '白色接插件、黄色接插件'），mode 可选 detection 或 segmentation。",
+        {"proposal_id": int, "chinese_labels": str, "mode": str},
+    )
+    async def mcp_start_mf(args):
+        def _do():
+            from hub.services import maskflow_training
+            pid = int(args.get("proposal_id") or 0)
+            prop = agent_runner.get_proposal(pid)
+            if not prop:
+                return {"error": f"提案 #{pid} 不存在"}
+            mp = prop.get("media_path") or ""
+            if not mp or not os.path.isfile(mp):
+                return {"error": "当前提案没有可用的参考素材文件"}
+            job = maskflow_training.create_job(
+                prop["model_code"],
+                (args.get("mode") or "detection").strip(),
+                args.get("chinese_labels") or prop.get("input_intent") or "白色接插件",
+                [],
+                proposal_media=mp,
+                proposal_id=pid,
+                pilot_first=True,
+            )
+            return {"ok": True, "job": job, "proposal": agent_runner.get_proposal(pid)}
+        return await wrap_tool("start_maskflow_training", _do, args)
+
+    @claude_tool(
+        "get_maskflow_status",
+        "查询指定提案关联的深度学习训练任务阶段、SAM3 英文提示词、试标图本地路径 pilot_preview_local、漏标警告与复核链接",
+        {"proposal_id": int},
+    )
+    async def mcp_get_mf(args):
+        def _do():
+            from hub.services import maskflow_training
+            pid = int(args.get("proposal_id") or 0)
+            job = maskflow_training.get_job_for_proposal(pid) if pid else None
+            if not job:
+                jobs = maskflow_training.list_jobs()
+                return {"jobs": jobs[:5], "note": "当前提案尚未创建 MaskFlow 训练任务"}
+            return {"ok": True, "job": job}
+        return await wrap_tool("get_maskflow_status", _do, args)
+
+    @claude_tool(
+        "refine_maskflow_pilot",
+        "在看完试标图后，改写 SAM3 英文视觉提示词并仅重跑第 1 张试标图（最多 2 轮止损）。updated_prompts_json 为 JSON 对象字符串，如 {\"白色接插件\": \"small white 4-pin PCB socket at board edge\"}",
+        {"job_id": int, "updated_prompts_json": str},
+    )
+    async def mcp_refine_mf(args):
+        def _do():
+            from hub.services import maskflow_training
+            jid = int(args.get("job_id") or 0)
+            prompts = json.loads(args.get("updated_prompts_json") or "{}")
+            job = maskflow_training.refine_pilot_prompts(jid, prompts)
+            prop = agent_runner.get_proposal(job["proposal_id"]) if job.get("proposal_id") else None
+            return {"ok": True, "job": job, "proposal": prop}
+        return await wrap_tool("refine_maskflow_pilot", _do, args)
+
+    @claude_tool(
+        "confirm_pilot_and_batch",
+        "工程师确认第 1 张 SAM3 试标效果满意后，放行对全部样图的批量自动标注",
+        {"job_id": int},
+    )
+    async def mcp_confirm_mf(args):
+        def _do():
+            from hub.services import maskflow_training
+            job = maskflow_training.confirm_pilot_and_batch(int(args.get("job_id") or 0))
+            prop = agent_runner.get_proposal(job["proposal_id"]) if job.get("proposal_id") else None
+            return {"ok": True, "job": job, "proposal": prop}
+        return await wrap_tool("confirm_pilot_and_batch", _do, args)
+
+    @claude_tool(
         "list_pending_proposals",
         "查询收件箱中待审批/待确认的新场景规划或调优提案列表",
         {"status": str},
@@ -863,21 +949,17 @@ async def _run_claude_code_stream(
 
     sdk_server = create_sdk_mcp_server(
         name="vision_hub",
-        version="2.0.0",
+        version="2.1.0",
         tools=[
             mcp_overview, mcp_results, mcp_defects, mcp_packs,
             mcp_inspect_img, mcp_get_mem, mcp_save_mem, mcp_stage_proposal,
             mcp_get_proposal, mcp_retest_proposal, mcp_update_annotations,
-            mcp_override_route, mcp_list_proposals, mcp_sql,
+            mcp_override_route, mcp_start_mf, mcp_get_mf, mcp_refine_mf, mcp_confirm_mf,
+            mcp_list_proposals, mcp_sql,
         ],
     )
 
-    model_name = (agent_runner.AGENT_CONFIG.get("claude_model") or "").strip() or None
-    api_key = (agent_runner.AGENT_CONFIG.get("claude_api_key") or "").strip()
-    env_override = {}
-    if api_key:
-        env_override["ANTHROPIC_API_KEY"] = api_key
-
+    provider_options = agent_runner.get_claude_provider_options()
     opts_kwargs = dict(
         system_prompt=AGENT_SYSTEM_PROMPT,
         mcp_servers={"vision_hub": sdk_server},
@@ -900,15 +982,18 @@ async def _run_claude_code_stream(
             "mcp__vision_hub__retest_proposal",
             "mcp__vision_hub__update_proposal_annotations",
             "mcp__vision_hub__override_proposal_route",
+            "mcp__vision_hub__start_maskflow_training",
+            "mcp__vision_hub__get_maskflow_status",
+            "mcp__vision_hub__refine_maskflow_pilot",
+            "mcp__vision_hub__confirm_pilot_and_batch",
             "mcp__vision_hub__list_pending_proposals",
             "mcp__vision_hub__run_sql_readonly",
         ],
-        model=model_name,
         cli_path=caps["claude_path"] or None,
         permission_mode="bypassPermissions",
         max_turns=8,
         include_partial_messages=True,
-        env=env_override,
+        **provider_options,
     )
     if sdk_session_id:
         opts_kwargs["resume"] = sdk_session_id
@@ -932,9 +1017,18 @@ async def _run_claude_code_stream(
             for c in pdet["matrix"]:
                 lp = f" | 对比图本地路径: {c['local_path']} (URL: {c['image_url']})" if c.get("local_path") else ""
                 mat_lines.append(f"  - [{c['group']}] {c['label']}: 实测={c['actual']} ({'通过' if c['passed'] else '未通过'}){lp}")
+            mf_job = agent_runner.get_proposal(active_pid).get("training_job")
+            mf_line = ""
+            if mf_job:
+                mf_line = (
+                    f"关联深度学习训练任务 #{mf_job['id']}: 阶段={mf_job['stage_label']} ({mf_job['status']}) | "
+                    f"提示词={json.dumps(mf_job.get('prompts', {}), ensure_ascii=False)} | 试标重试={mf_job['pilot_retry_count']}/{mf_job['pilot_max_retries']}\n"
+                    + (f"试标叠加图本地路径 (可直接 Read 核查): {mf_job['pilot_preview_local']}\n" if mf_job.get("pilot_preview_local") else "")
+                )
             ctx_notes.append(
                 f"当前活跃提案 #{pdet['id']} | 料号: {pdet['model_code']} | 场景: {pdet['scene_type']} ({pdet['scene_display_name']}) | 状态: {pdet['status']}\n"
                 + (f"样本参考图本地路径 (可直接 Read 看图重新标注): {pdet['reference_image_path']}\n" if pdet.get("reference_image_path") else "")
+                + mf_line
                 + f"当前已标注框数量: {len(pdet.get('annotations') or [])}\n"
                 + f"当前候选参数: {json.dumps(pdet['after_params'], ensure_ascii=False)}\n"
                 + "守护矩阵结果:\n" + "\n".join(mat_lines)
@@ -1046,7 +1140,7 @@ async def _run_claude_code_stream(
         "sdk_session_id": new_sdk_sid,
         "duration_ms": round((time.time() - t_start) * 1000, 1),
         "cost_usd": cost_usd,
-        "kernel_label": f"Claude Code ({model_name or '默认'})",
+        "kernel_label": f"Claude Code ({provider_options['model'] or '默认'})",
     }
 
 

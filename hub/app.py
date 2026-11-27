@@ -7,7 +7,7 @@ import asyncio
 import datetime
 from typing import Optional
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -15,7 +15,7 @@ from pydantic import BaseModel
 from hub import db
 from hub import agent_runner
 from hub import quality_agent
-from hub.services import storage_gc, solution_router, vlm_annotator
+from hub.services import maskflow_training, storage_gc, solution_router, vlm_annotator
 from core import vision_engine as ve
 from core import pack_manager as pm
 from core.scenes import get_scene, list_scenes
@@ -49,6 +49,33 @@ async def _start_periodic_gc():
             except Exception as e:
                 print(f"[GC LOOP ERR] {e}")
     asyncio.create_task(_gc_loop())
+
+
+@app.on_event("startup")
+async def _start_maskflow_jobs():
+    if not maskflow_training.config()["configured"]:
+        return
+
+    async def _sync_jobs():
+        while True:
+            try:
+                await asyncio.to_thread(maskflow_training.advance_jobs)
+            except Exception as exc:
+                print(f"[MaskFlow] 任务同步失败: {type(exc).__name__}")
+            await asyncio.sleep(5)
+
+    app.state.maskflow_jobs = asyncio.create_task(_sync_jobs())
+
+
+@app.on_event("shutdown")
+async def _stop_maskflow_jobs():
+    worker = getattr(app.state, "maskflow_jobs", None)
+    if worker:
+        worker.cancel()
+        try:
+            await worker
+        except asyncio.CancelledError:
+            pass
 
 
 class ModelCreate(BaseModel):
@@ -1954,7 +1981,7 @@ def api_list_scenes():
 def api_system_health():
     health = storage_gc.get_disk_health()
     conn = db.get_conn()
-    pending_props = conn.execute("SELECT COUNT(*) FROM ai_proposals WHERE status IN ('pending','needs_clarify','planning','need_training_data')").fetchone()[0]
+    pending_props = conn.execute("SELECT COUNT(*) FROM ai_proposals WHERE status IN ('pending','needs_clarify','planning','need_training_data','training_active')").fetchone()[0]
     alert_stations = conn.execute("SELECT COUNT(*) FROM stations WHERE consec_ng >= 5").fetchone()[0]
     conn.close()
     health["pending_proposals"] = pending_props
@@ -2190,6 +2217,7 @@ async def api_import_onnx_pack(
     push_station_id: str = Form("NONE"),
     onnx_file: UploadFile = File(...),
     ref_file: Optional[UploadFile] = File(None),
+    expected_counts: Optional[str] = Form(None),
 ):
     """Import an external .onnx model, inspect tensors + Dry-Run + SHA256, package as v2 surface_defect .zip!"""
     import cv2
@@ -2198,6 +2226,19 @@ async def api_import_onnx_pack(
     code = model_code.strip().upper()
     if not code:
         raise HTTPException(400, "请填写料号编码")
+    label_list = [x.strip() for x in labels.split(",") if x.strip()] or ["defect"]
+    part_counts = None
+    if expected_counts is not None:
+        try:
+            part_counts = json.loads(expected_counts)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(400, "预期数量需填写为 JSON 对象") from exc
+        if (
+            onnx_protocol != "yolo_det" or not isinstance(part_counts, dict)
+            or set(part_counts) != set(label_list) or len(part_counts) != len(label_list)
+            or any(type(count) is not int or count < 0 for count in part_counts.values())
+        ):
+            raise HTTPException(400, "预期数量仅支持 YOLO 检测，需为每个标签填写一个非负整数")
     onnx_bytes = await onnx_file.read()
     if len(onnx_bytes) < 16:
         raise HTTPException(400, "ONNX 文件为空或损坏")
@@ -2214,7 +2255,6 @@ async def api_import_onnx_pack(
         ref_bgr = np.full((420, 640, 3), 24, dtype=np.uint8)
         cv2.putText(ref_bgr, f"ONNX: {code} ({onnx_protocol})", (32, 210), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (220, 230, 245), 2, cv2.LINE_AA)
 
-    label_list = [x.strip() for x in labels.split(",") if x.strip()] or ["defect"]
     onnx_meta = {
         "protocol": onnx_protocol or meta.get("protocol", "classifier"),
         "input_name": meta["input_name"],
@@ -2236,6 +2276,8 @@ async def api_import_onnx_pack(
         "min_defect_area": 65,
         "labels": label_list,
     }
+    if part_counts is not None:
+        params["expected_counts"] = part_counts
     tmpl_data = {
         "scene_type": "surface_defect",
         "input_mode": "single_frame",
@@ -2243,7 +2285,7 @@ async def api_import_onnx_pack(
         "ref_bgr": ref_bgr,
         "roi_zones": [],
         "onnx_bytes": onnx_bytes,
-        "onnx_meta": onnx_meta,
+        "onnx_spec": onnx_meta,
         "preview_bgr": ref_bgr,
     }
 
@@ -2304,6 +2346,99 @@ def api_list_training_jobs(model_code: str = ""):
         rows = conn.execute("SELECT * FROM training_jobs ORDER BY id DESC LIMIT 30").fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
+
+class RefinePilotReq(BaseModel):
+    prompts: dict
+
+
+@app.get("/api/maskflow/jobs")
+def api_maskflow_jobs(proposal_id: Optional[int] = None, model_code: str = ""):
+    return {**maskflow_training.config(), "jobs": maskflow_training.list_jobs(proposal_id=proposal_id, model_code=model_code)}
+
+
+@app.post("/api/maskflow/jobs", status_code=201)
+def api_create_maskflow_job(
+    model_code: str = Form(""),
+    mode: str = Form("detection"),
+    labels: str = Form(...),
+    epochs: int = Form(50),
+    image_size: int = Form(640),
+    proposal_id: Optional[int] = Form(None),
+    pilot_first: bool = Form(True),
+    files: list[UploadFile] = File(default=[]),
+):
+    media = None
+    if proposal_id:
+        proposal = agent_runner.get_proposal(proposal_id)
+        media = (proposal or {}).get("media_path")
+        if not media or not os.path.isfile(media):
+            raise HTTPException(404, "提案的参考素材不存在")
+        model_code = model_code.strip() or proposal["model_code"]
+    try:
+        return maskflow_training.create_job(
+            model_code, mode, labels, [(file.filename or "", file.file) for file in files], media,
+            epochs=epochs, image_size=image_size, proposal_id=proposal_id, pilot_first=pilot_first,
+        )
+    except maskflow_training.MaskFlowError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/maskflow/jobs/{job_id}/confirm_pilot")
+def api_confirm_maskflow_pilot(job_id: int):
+    try:
+        return maskflow_training.confirm_pilot_and_batch(job_id)
+    except maskflow_training.MaskFlowError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+
+
+@app.post("/api/maskflow/jobs/{job_id}/refine_pilot")
+def api_refine_maskflow_pilot(job_id: int, req: RefinePilotReq):
+    try:
+        return maskflow_training.refine_pilot_prompts(job_id, req.prompts)
+    except maskflow_training.MaskFlowError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/maskflow/jobs/{job_id}/samples")
+def api_add_maskflow_samples(job_id: int, files: list[UploadFile] = File(...)):
+    try:
+        return maskflow_training.add_samples(job_id, [(file.filename or "", file.file) for file in files])
+    except maskflow_training.MaskFlowError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/maskflow/jobs/{job_id}/retry")
+def api_retry_maskflow_job(job_id: int):
+    try:
+        return maskflow_training.retry_job(job_id)
+    except maskflow_training.MaskFlowError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+
+
+@app.get("/api/maskflow/jobs/{job_id}/download/{kind}")
+def api_download_maskflow_artifact(job_id: int, kind: str):
+    try:
+        remote = maskflow_training.download_artifact(job_id, kind)
+    except maskflow_training.MaskFlowError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+
+    def chunks():
+        with remote:
+            yield from remote.iter_content(chunk_size=1024 * 1024)
+
+    extension = "onnx" if kind == "onnx" else "zip"
+    return StreamingResponse(
+        chunks(),
+        media_type="application/octet-stream" if kind == "onnx" else "application/zip",
+        headers={"Content-Disposition": f'attachment; filename="training_{job_id}_{kind}.{extension}"'},
+    )
 
 
 @app.get("/api/proposals")

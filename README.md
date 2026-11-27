@@ -39,3 +39,29 @@ python3 run_all.py
 启动后访问：
 - 视觉质检中枢平台：http://localhost:8088
 - 产线轻量检测端：http://localhost:8089
+
+## 用样图训练 MaskFlow 模型
+
+在 GPU 主机启动 [MaskFlow](https://github.com/ZhangEmo28/maskflow#快速开始) 并加载 SAM 3 权重。启动时包含训练服务。
+
+```bash
+docker compose --profile training up -d --build
+```
+
+在 Hub 的启动环境中配置以下变量，然后启动或重启 Hub。
+
+| 变量 | 用途 |
+| --- | --- |
+| `MASKFLOW_URL` | Hub 能访问的 MaskFlow 地址，例如 `http://gpu-host:3000` |
+| `MASKFLOW_API_TOKEN` | MaskFlow「账户设置 → API Token」签发的令牌 |
+| `MASKFLOW_WEB_URL` | 浏览器使用的 MaskFlow 地址，可选，默认使用 `MASKFLOW_URL` |
+
+本机试验实例也可以把这些配置放入忽略目录 `.maskflow-local/hub.json`。环境变量中的服务地址与令牌优先。Apple Silicon 上可以通过原生 PyTorch MPS 运行训练服务，API 和数据库运行在 Docker 中。
+
+本机自动预标需要把 `sam3.pt` 放到 `.maskflow-local/models/sam3.pt`。可以从 [Meta SAM 3 官方页面](https://huggingface.co/facebook/sam3) 申请下载权限，或从 [Cubert 公开镜像](https://huggingface.co/cubert-gmbh/sam3) 获取同一权重。镜像附带原版 SAM 许可。安装前可通过 Hugging Face 的文件元数据核对 SHA-256。
+
+1. 在「料号与算法」或提案面板打开「从样图训练」。选择矩形框或轮廓，填写目标，例如 `白色接插件 = white electrical connector`，上传未标注的照片。每段视频取一张参考帧。也可以带上当前提案的原始素材。
+2. Hub 上传样图并触发 SAM 3 批量标注。任务显示「待 SAM 3 权重」时，也可以在任务中同名的 MaskFlow 项目手工标注。复核时确认每张图的目标，图中确实没有目标时可标为背景。
+3. Hub 自动用确认的数据做训练检查。任务显示「待补样」时可继续上传独立板件或采集批次的样图。训练、验证、测试使用 70/20/10 划分，MaskFlow 会尝试把近重复照片分在同一集合。
+4. 训练检查通过后进入队列。「训练参数」可以设置轮数和图片尺寸。初始权重使用 `yolo11n.pt` 或 `yolo11n-seg.pt`。如果令牌所属账号有基础权重管理权限，Hub 会在需要时启动下载。
+5. 任务卡显示训练进度和验证指标。可以下载这次实际训练用的 YOLO 数据集 ZIP、导出的 ONNX 和完整训练包。

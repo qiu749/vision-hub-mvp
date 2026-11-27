@@ -15,8 +15,8 @@ from core.scenes.base import SceneEngine, BaseInspectionSession, register_scene
 
 
 class _LedMarqueeSession(BaseInspectionSession):
-    def __init__(self, pack_data: dict, fps: float = 30.0):
-        self._inner = RealtimeInspectionSession(pack_data, fps=fps)
+    def __init__(self, pack_data: dict, fps: float = 30.0, initial_bg: np.ndarray | None = None):
+        self._inner = RealtimeInspectionSession(pack_data, fps=fps, initial_bg=initial_bg)
         self._pack = pack_data
 
     def process_frame(self, bgr: np.ndarray) -> dict:
@@ -71,8 +71,8 @@ class LedMarqueeScene(SceneEngine):
         tmpl["input_mode"] = self.input_mode
         return tmpl
 
-    def create_session(self, pack_data: dict, fps: float = 30.0) -> BaseInspectionSession:
-        return _LedMarqueeSession(pack_data, fps=fps)
+    def create_session(self, pack_data: dict, fps: float = 30.0, initial_bg: np.ndarray | None = None) -> BaseInspectionSession:
+        return _LedMarqueeSession(pack_data, fps=fps, initial_bg=initial_bg)
 
     def run_guard_scenarios(self, base_pack: dict, cand_pack: dict, media_path: str, fp_media_path: str | None = None, save_ov_fn=None) -> list[dict]:
         from core import pack_manager as pm

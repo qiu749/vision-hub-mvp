@@ -99,6 +99,53 @@ AGENT_CONFIG = {
     "openai_model": os.environ.get("INTRANET_OPENAI_MODEL", "qwen2.5-coder:32b"),
 }
 
+_CLAUDE_CONNECTION_ENV = (
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+)
+_CLAUDE_MODEL_ENV = (
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    "CLAUDE_CODE_MODEL_CAPABILITIES",
+)
+
+
+def get_claude_provider_options() -> dict:
+    """Supply provider settings to Claude SDK sessions with setting_sources disabled."""
+    model = AGENT_CONFIG.get("claude_model", "").strip() or os.environ.get("ANTHROPIC_MODEL") or None
+    api_key = AGENT_CONFIG.get("claude_api_key", "").strip()
+    env = {"ANTHROPIC_API_KEY": api_key} if api_key else {}
+    provider_flags = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
+    # Treat a service-level provider as a unit so its credentials and endpoint stay paired.
+    if api_key or any(os.environ.get(key) for key in (*_CLAUDE_CONNECTION_ENV, *provider_flags)):
+        return {"model": model, "env": env}
+
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"
+    settings_path = os.path.join(os.path.expanduser(config_dir), "settings.json")
+    try:
+        with open(settings_path, encoding="utf-8") as file:
+            settings = json.load(file)
+    except (OSError, ValueError):
+        settings = {}
+    if not isinstance(settings, dict):
+        settings = {}
+
+    profile_env = settings.get("env")
+    if isinstance(profile_env, dict):
+        for key in (*_CLAUDE_CONNECTION_ENV, *_CLAUDE_MODEL_ENV):
+            value = profile_env.get(key)
+            if isinstance(value, str) and value.strip() and not os.environ.get(key):
+                env[key] = value
+    profile_model = settings.get("model")
+    if not model:
+        model = env.get("ANTHROPIC_MODEL") or (profile_model.strip() if isinstance(profile_model, str) else "") or None
+    return {"model": model, "env": env}
+
 
 def get_runtime_capabilities() -> dict:
     codex_cfg = AGENT_CONFIG.get("codex_bin") or "codex"
@@ -287,7 +334,7 @@ def commit_candidate_pack(
         "slots": loaded.get("slots"),
         "roi_zones": loaded.get("roi_zones"),
         "onnx_bytes": loaded.get("onnx_bytes"),
-        "onnx_meta": loaded.get("onnx_meta"),
+        "onnx_spec": loaded.get("onnx_spec"),
         "preview_bgr": preview_bgr,
     }
     zip_name = f"PKG_{model_code}_{version}_{int(time.time())}.zip"
@@ -952,12 +999,24 @@ def build_plugin_from_overrides(model_code: str, overrides: dict, notes: str = "
             if k == "disable_color_check":
                 disable_color = bv
             lines.append(f'    params["{k}"] = {bv}')
-        elif ftype == "float" or k in ("miss_ratio_thresh", "presence_ratio_thresh", "conf_thresh"):
+        elif ftype == "float" or k in ("miss_ratio_thresh", "presence_ratio_thresh", "conf_thresh", "anomaly_score_thresh"):
             lines.append(f'    params["{k}"] = {round(float(v), 3)}')
         elif ftype == "int" or isinstance(v, (int, float)):
             lines.append(f'    params["{k}"] = {int(round(float(v)))}')
         else:
             lines.append(f'    params["{k}"] = {json.dumps(str(v), ensure_ascii=False)}')
+    if "judgement_mode" in overrides and overrides["judgement_mode"] in ("counting", "defect"):
+        jm = overrides["judgement_mode"]
+        lines.append(f'    params["judgement_mode"] = {json.dumps(jm)}')
+        if jm == "defect":
+            lines.append('    params["expected_counts"] = None')
+    if "expected_counts" in overrides and overrides.get("judgement_mode") != "defect":
+        ec = overrides["expected_counts"]
+        if ec is None:
+            lines.append('    params["expected_counts"] = None')
+        elif isinstance(ec, dict):
+            clean_ec = {str(ck): max(0, int(cv)) for ck, cv in ec.items()}
+            lines.append(f'    params["expected_counts"] = {json.dumps(clean_ec, ensure_ascii=False)}')
     if not lines:
         lines.append("    pass")
 
@@ -1079,6 +1138,9 @@ def run_guard_regression_matrix(
     diffs = compute_param_diffs(before_params, after_params)
     schema_keys = [f["key"] for f in engine.get_param_schema()]
     clean_after = {k: after_params.get(k) for k in schema_keys if k in after_params}
+    for extra_k in ("judgement_mode", "expected_counts", "labels", "onnx_protocol", "mode"):
+        if extra_k in after_params:
+            clean_after[extra_k] = after_params.get(extra_k)
 
     return {
         "ok": True,
@@ -1143,6 +1205,11 @@ def _row_to_proposal(r) -> dict:
                     pass
             if os.path.isfile(ref_full):
                 d["media_url"] = f"/api/files/{ref_rel}"
+    try:
+        from hub.services import maskflow_training
+        d["training_job"] = maskflow_training.get_job_for_proposal(d["id"])
+    except Exception:
+        d["training_job"] = None
     return d
 
 
@@ -1339,7 +1406,7 @@ def _promote_draft_pack(prop: dict, push_station_id: str, canary_total: int = 20
         "slots": loaded.get("slots"),
         "roi_zones": loaded.get("roi_zones"),
         "onnx_bytes": loaded.get("onnx_bytes"),
-        "onnx_meta": loaded.get("onnx_meta"),
+        "onnx_spec": loaded.get("onnx_spec"),
         "preview_bgr": preview_bgr,
     }
     zip_name = f"PKG_{model_code}_{version}_{int(time.time())}.zip"

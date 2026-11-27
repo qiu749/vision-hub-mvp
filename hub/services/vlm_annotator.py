@@ -85,17 +85,19 @@ async def _claude_vlm_boxes(image_path: str, scene_type: str, intent: str) -> li
     if not HAS_CLAUDE_SDK or not caps.get("claude_installed"):
         raise RuntimeError("Claude Code 未就绪")
 
-    task_desc = (
-        "找出图中每一个端子槽位/彩色导线插针区域，按从左到右顺序编号，给出归一化坐标 bbox_norm=[x1,y1,x2,y2] (0~1000整数) 与导线颜色 expected_color(红/蓝/黄/绿/黑/白/灰/橙/紫)。"
-        if scene_type == "terminal_wiring"
-        else "找出图中需要重点检查外观瑕疵（划痕/脏污/缺件/丝印）的主检测区域，给出归一化坐标 bbox_norm=[x1,y1,x2,y2] (0~1000整数) 与中文区域名 label。"
-    )
+    target = (intent or "").strip()
+    if not target or target == scene_type:
+        target = (
+            "逐个框出可见的端子槽位或导线插针区域，从左到右编号并标明线色。"
+            if scene_type == "terminal_wiring"
+            else "框出需要检查划痕、脏污、缺件或丝印的主要外观区域。"
+        )
     prompt = (
         f"请先用 Read 工具查看图片：{image_path}\n"
-        f"业务需求：{intent or scene_type}\n"
-        f"标注要求：{task_desc}\n"
-        "请只返回一个合法 JSON 数组（不要多余解释），格式示例：\n"
-        '[{"label": "Slot 1 (红线)", "bbox_norm": [120, 350, 210, 780], "expected_color": "红", "check_color": true}]'
+        f"本次标注目标：{target}\n"
+        "按照目标限定的对象、范围和粒度画框。只标图中可辨认的目标，找不到时返回 []。\n"
+        "只返回 JSON 数组。每项包含中文 label、bbox_norm=[x1,y1,x2,y2]（0 到 1000 的整数）、"
+        "expected_color 和 check_color。需要查色时填写颜色并将 check_color 设为 true，其他情况填空字符串和 false。"
     )
     opts = ClaudeAgentOptions(
         cli_path=caps["claude_path"] or None,
@@ -108,6 +110,7 @@ async def _claude_vlm_boxes(image_path: str, scene_type: str, intent: str) -> li
         disallowed_tools=["Bash", "Glob", "Grep", "Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch", "Agent", "Skill"],
         permission_mode="bypassPermissions",
         max_turns=3,
+        **agent_runner.get_claude_provider_options(),
     )
     saved_guard = os.environ.pop("CLAUDECODE", None)
     text_parts = []
@@ -116,11 +119,16 @@ async def _claude_vlm_boxes(image_path: str, scene_type: str, intent: str) -> li
             await client.query(prompt)
             async for msg in client.receive_response():
                 if isinstance(msg, AssistantMessage):
+                    if getattr(msg, "error", None):
+                        raise RuntimeError(str(msg.error))
                     for b in msg.content:
                         if isinstance(b, TextBlock) and b.text:
                             text_parts.append(b.text)
-                elif isinstance(msg, ResultMessage) and msg.result and not text_parts:
-                    text_parts.append(msg.result)
+                elif isinstance(msg, ResultMessage):
+                    if msg.is_error:
+                        raise RuntimeError(msg.result or msg.subtype)
+                    if msg.result and not text_parts:
+                        text_parts.append(msg.result)
     finally:
         if saved_guard is not None:
             os.environ["CLAUDECODE"] = saved_guard
@@ -132,7 +140,7 @@ async def _claude_vlm_boxes(image_path: str, scene_type: str, intent: str) -> li
     return json.loads(m.group(0))
 
 
-def pre_annotate_image(media_path: str, scene_type: str = "terminal_wiring", intent: str = "", use_vlm: bool = True, timeout_s: float = 38.0) -> dict:
+def pre_annotate_image(media_path: str, scene_type: str = "terminal_wiring", intent: str = "", use_vlm: bool = True, timeout_s: float = 120.0) -> dict:
     """
     Hybrid VLM + OpenCV pre-annotation with strict clamping and guaranteed non-failing fallback.
     """
@@ -146,7 +154,7 @@ def pre_annotate_image(media_path: str, scene_type: str = "terminal_wiring", int
 
     source = "opencv_fallback"
     boxes = []
-    vlm_note = ""
+    vlm_error = ""
 
     if use_vlm:
         try:
@@ -154,22 +162,29 @@ def pre_annotate_image(media_path: str, scene_type: str = "terminal_wiring", int
             boxes = _clamp_boxes(raw_boxes, W, H, bgr, scene_type)
             if boxes:
                 source = "claude_vlm"
-                vlm_note = f"Claude VLM 自动预标 {len(boxes)} 个目标区域"
+            else:
+                vlm_error = "VLM 未返回符合目标的有效框"
+        except asyncio.TimeoutError:
+            vlm_error = f"VLM 预标等待超过 {timeout_s:g} 秒"
         except Exception as e:
-            vlm_note = f"VLM 预标超时或降级（{str(e)[:60]}），已由 OpenCV 自动提议初始框"
+            vlm_error = f"VLM 预标失败（{str(e)[:60] or type(e).__name__}）"
 
-    if not boxes:
+    if boxes:
+        note = f"Claude VLM 自动预标 {len(boxes)} 个目标区域"
+    else:
         if scene_type == "terminal_wiring":
             boxes = auto_propose_terminal_slots(bgr)
         else:
             boxes = _fallback_surface_zones(bgr)
-        if not vlm_note:
-            vlm_note = f"OpenCV 自动提议 {len(boxes)} 个初始区域"
+        note = f"OpenCV 自动提议 {len(boxes)} 个初始区域"
+        if vlm_error:
+            note = f"{vlm_error}。{note}"
 
     return {
         "ok": True,
         "source": source,
-        "note": vlm_note,
+        "note": note,
+        "vlm_error": vlm_error,
         "width": W,
         "height": H,
         "image_rel": norm_rel,

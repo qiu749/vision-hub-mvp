@@ -1236,6 +1236,7 @@
             <option value="ALL">下发至全部工位</option>
           </select>
           <button class="btn btn-sm" onclick="openUploadZipModal()">导入 .zip</button>
+          <button class="btn btn-sm" onclick="openMaskFlowTraining()">从样图训练</button>
           <button class="btn btn-primary btn-sm" onclick="openQuickWizard()">新建料号</button>
         </div>
       </div>
@@ -1365,18 +1366,27 @@
               <div id="prop-guard-banner"></div>
               <div style="font-size:12px;color:var(--text-2);line-height:1.55;" id="prop-diagnosis"></div>
 
+              <div id="prop-dl-card-section" style="display:none;"></div>
+
               <!-- ADAPTIVE VISUAL STAGE: Canvas ROI (terminal/surface) OR Key Steps (led) OR Training Data -->
               <div id="prop-canvas-section" style="display:none;">
+                <div class="field">
+                  <label for="prop-vlm-intent">本次标注目标</label>
+                  <textarea id="prop-vlm-intent" rows="2" placeholder="例如：只框白色接插件，每个接插件外壳一个框"></textarea>
+                </div>
                 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;flex-wrap:wrap;gap:6px;">
                   <span style="font-size:11.5px;color:var(--text-2);font-weight:600;">交互式画布标注 (拖拽微调后复测)</span>
                   <div style="display:flex;gap:5px;flex-wrap:wrap;">
                     <button class="btn btn-xs" id="prop-vlm-reann-btn" onclick="reVlmAnnotateActiveProposal()">VLM 重标</button>
                     <button class="btn btn-primary btn-xs" id="prop-save-boxes-btn" onclick="saveCanvasBoxesAndReverify()">保存框并复测</button>
-                    <a class="btn btn-xs" id="prop-exp-yolo" href="#" target="_blank">导出 YOLO</a>
-                    <a class="btn btn-xs" id="prop-exp-coco" href="#" target="_blank">COCO</a>
+                    <button class="btn btn-xs" onclick="openMaskFlowTraining(AG.activeProposal)">升级深度学习</button>
                   </div>
                 </div>
                 <div id="prop-roi-host"></div>
+                <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:4px;font-size:11px;">
+                  <a style="color:var(--muted);text-decoration:none;" id="prop-exp-yolo" href="#" target="_blank">导出 YOLO 标注</a>
+                  <a style="color:var(--muted);text-decoration:none;" id="prop-exp-coco" href="#" target="_blank">导出 COCO</a>
+                </div>
               </div>
 
               <div id="prop-led-steps-section" style="display:none;">
@@ -1391,7 +1401,8 @@
                 <div style="font-size:12.5px;font-weight:600;color:#fbbf24;">样本积累中 · 建议走 ONNX 深度学习模型</div>
                 <div style="font-size:12px;color:var(--text-2);" id="prop-training-desc">已建立数据收集任务（目标：30 张良品 + 5 张典型不良）。若已有外部训好的 .onnx 模型，可直接导入上线。</div>
                 <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                  <button class="btn btn-primary btn-xs" onclick="openQuickWizard('onnx', AG.activeProposal ? AG.activeProposal.model_code : '')">直接导入 .onnx 模型</button>
+                  <button class="btn btn-primary btn-xs" onclick="openMaskFlowTraining(AG.activeProposal)">从样图训练</button>
+                  <button class="btn btn-xs" onclick="openQuickWizard('onnx', AG.activeProposal ? AG.activeProposal.model_code : '')">直接导入 .onnx 模型</button>
                   <button class="btn btn-xs" onclick="overrideActiveProposalRoute('surface_defect')">先用免训练差分试跑</button>
                 </div>
               </div>
@@ -1426,6 +1437,7 @@
                   <span style="font-size:11.5px;color:var(--text-2);font-weight:600;">人工微调参数并复测</span>
                   <button class="btn btn-xs" id="prop-retest-btn" onclick="retestActiveProposal()">微调并重跑守护矩阵</button>
                 </div>
+                <div id="prop-onnx-rules-wrap" style="display:none;margin-bottom:10px;padding:9px;border-radius:8px;background:var(--bg);border:1px solid var(--border);"></div>
                 <div class="tweak-grid" id="prop-tweak-grid"></div>
               </div>
             </div>
@@ -1644,6 +1656,7 @@
 </div>
 
 <script src="/static/js/roi_studio.js"></script>
+<script src="/static/js/maskflow_training.js"></script>
 <script>
 const SCENE_BADGES = {
   led_marquee: '跑马灯时序',
@@ -1737,7 +1750,7 @@ async function refreshAll() {
   ]);
   cacheStudio = studio; cachePacks = packs; cacheStations = stations; cacheDesktop = desk; cacheRecent = recent;
   AG.allProposals = allProps || [];
-  AG.pendingProposals = (allProps || []).filter(p => ['pending', 'needs_clarify', 'planning', 'need_training_data'].includes(p.status));
+  AG.pendingProposals = (allProps || []).filter(p => ['pending', 'needs_clarify', 'planning', 'need_training_data', 'training_active'].includes(p.status));
   renderPendingProposalIndicators();
   renderAgInboxList();
 
@@ -3147,6 +3160,7 @@ function renderAgInboxList() {
     needs_clarify: ['需确认', 'tag-warn'],
     pending: ['待审批', 'tag-pass'],
     need_training_data: ['需补数据', 'tag-warn'],
+    training_active: ['深度学习中', 'tag-blue'],
   };
   el.innerHTML = list.map(p => {
     const [stLbl, stCls] = stMap[p.status] || [p.status, ''];
@@ -3189,21 +3203,38 @@ async function overrideActiveProposalRoute(forceScene = '') {
   await resolveClarifyProposal(AG.activeProposal.id, sc);
 }
 
-async function reVlmAnnotateActiveProposal() {
-  if (!AG.activeProposal) return;
+function setVlmAnnotationBusy(busy) {
   const btn = document.getElementById('prop-vlm-reann-btn');
-  btn.disabled = true; btn.textContent = '预标中...';
+  btn.disabled = busy;
+  btn.textContent = busy ? '预标中...' : 'VLM 重标';
+  document.getElementById('prop-vlm-intent').readOnly = busy;
+}
+
+async function reVlmAnnotateActiveProposal() {
+  const proposal = AG.activeProposal;
+  const studio = roiStudioInst;
+  if (!proposal || !studio) return;
+  const input = document.getElementById('prop-vlm-intent');
+  const intent = input.value.trim() || (proposal.input_intent || '').trim();
+  input.value = intent;
+  setVlmAnnotationBusy(true);
   try {
     const r = await api('/api/vlm/annotate', {
       method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ proposal_id: AG.activeProposal.id, scene_type: AG.activeProposal.scene_type, use_vlm: true }),
+      body: JSON.stringify({ proposal_id: proposal.id, scene_type: proposal.scene_type, intent, use_vlm: true }),
     });
-    if (roiStudioInst && r.boxes) roiStudioInst.setBoxes(r.boxes);
-    showToast(r.note || `已预标 ${r.boxes ? r.boxes.length : 0} 个区域`);
+    if (roiStudioInst !== studio) return;
+    if (r.source === 'opencv_fallback') {
+      showToast(r.vlm_error || r.note || 'VLM 重标失败', 6000);
+      return;
+    }
+    if (!Array.isArray(r.boxes)) throw new Error('预标结果缺少标注框，请重试。');
+    studio.setBoxes(r.boxes);
+    showToast(r.note || `已预标 ${r.boxes.length} 个区域`);
   } catch (e) {
-    showToast(e.message, 4000);
+    if (roiStudioInst === studio) showToast(e.message, 4000);
   } finally {
-    btn.disabled = false; btn.textContent = 'VLM 重标';
+    if (roiStudioInst === studio) setVlmAnnotationBusy(false);
   }
 }
 
@@ -3246,6 +3277,7 @@ async function openProposalArtifact(propOrId) {
       planning: ['AI 规划中', 'tag-blue'],
       needs_clarify: ['需确认目标', 'tag-warn'],
       need_training_data: ['需补采样本', 'tag-warn'],
+      training_active: ['深度学习中', 'tag-blue'],
       error: ['执行异常', 'tag-ng'],
     };
     const [lbl, cls] = stTextMap[p.status] || (p.guard_passed ? ['待审批', 'tag-blue'] : ['红线告警', 'tag-ng']);
@@ -3271,9 +3303,14 @@ async function openProposalArtifact(propOrId) {
       tlWrap.style.display = 'none';
     }
 
+    const mfJob = p.training_job || null;
+    const mfActive = mfJob && !['completed', 'failed', 'cancelled'].includes(mfJob.status);
     if (p.status === 'planning') {
       document.getElementById('prop-guard-banner').innerHTML = `<div class="prop-guard-banner"><span class="spinner"></span><span>AI 正在执行场景路由、沙箱试建模与守护矩阵验收...</span></div>`;
       propPollTimer = setTimeout(() => { if (AG.activeProposal && AG.activeProposal.id === p.id) openProposalArtifact(p.id); }, 2000);
+    } else if (p.status === 'training_active' || mfActive) {
+      document.getElementById('prop-guard-banner').innerHTML = `<div class="prop-guard-banner"><span class="spinner"></span><span>深度学习闭环运行中（${escHtml(mfJob?.stage_label || '处理中')}），完成后将自动拉回 ONNX 成包并验收</span></div>`;
+      propPollTimer = setTimeout(() => { if (AG.activeProposal && AG.activeProposal.id === p.id) openProposalArtifact(p.id); }, 4000);
     } else if (p.status === 'needs_clarify') {
       document.getElementById('prop-guard-banner').innerHTML = `<div class="prop-guard-banner prop-guard-warn"><span class="dot dot-red"></span><span>请在左侧对话或上方路线下拉框确认检测目标</span></div>`;
     } else if (p.status === 'need_training_data') {
@@ -3284,6 +3321,12 @@ async function openProposalArtifact(propOrId) {
         : `<div class="prop-guard-banner prop-guard-warn"><span class="dot dot-red"></span><span>警告：防漏检红线未全部通过，请收紧阈值或调整画布框后重测！</span></div>`;
     }
     document.getElementById('prop-diagnosis').textContent = p.diagnosis || p.title || '';
+
+    // Unified 4-Stage Deep Learning Closed-Loop Card inside Proposal Artifact
+    const dlHost = document.getElementById('prop-dl-card-section');
+    if (dlHost && typeof window.renderInlineMaskFlowCard === 'function') {
+      window.renderInlineMaskFlowCard(p, dlHost);
+    }
 
     // Auto-morphing Right Visual Stage
     if (roiStudioInst) { roiStudioInst.destroy(); roiStudioInst = null; }
@@ -3296,10 +3339,17 @@ async function openProposalArtifact(propOrId) {
     ledStepsSec.style.display = 'none';
     trainSec.style.display = 'none';
 
-    if (p.status === 'need_training_data') {
+    const hasOnnxPack = !!(p.after_params && (p.after_params.onnx_protocol || p.after_params.mode === 'onnx'));
+    if (p.status === 'need_training_data' && !mfJob) {
       trainSec.style.display = 'flex';
-    } else if ((sc === 'terminal_wiring' || sc === 'surface_defect') && p.media_url && p.status !== 'planning') {
+    } else if ((sc === 'terminal_wiring' || sc === 'surface_defect') && p.media_url && p.status !== 'planning' && !mfActive && !hasOnnxPack) {
       canvasSec.style.display = 'block';
+      const intentInput = document.getElementById('prop-vlm-intent');
+      if (intentInput.dataset.proposalId !== String(p.id)) {
+        intentInput.dataset.proposalId = String(p.id);
+        intentInput.value = p.input_intent || '';
+      }
+      setVlmAnnotationBusy(false);
       document.getElementById('prop-exp-yolo').href = `/api/annotations/${encodeURIComponent(p.model_code)}/export?fmt=yolo`;
       document.getElementById('prop-exp-coco').href = `/api/annotations/${encodeURIComponent(p.model_code)}/export?fmt=coco`;
       const host = document.getElementById('prop-roi-host');
@@ -3356,12 +3406,43 @@ async function openProposalArtifact(propOrId) {
       diffWrap.style.display = 'none';
     }
 
-    // Dynamic Schema-Driven Parameter Controls
+    // Dynamic Schema-Driven Parameter Controls + Visual ONNX Counting/Defect Rules
     const schema = p.param_schema || [];
     const ap = p.after_params || {};
     const tweakSec = document.getElementById('prop-tweak-section');
+    const onnxRulesWrap = document.getElementById('prop-onnx-rules-wrap');
     if (schema.length && p.status === 'pending') {
       tweakSec.style.display = 'block';
+      const isOnnxScene = sc === 'surface_defect' && (ap.onnx_protocol || ap.mode === 'onnx' || ap.expected_counts !== undefined);
+      if (onnxRulesWrap) {
+        if (isOnnxScene) {
+          const ec = (ap.expected_counts && typeof ap.expected_counts === 'object') ? ap.expected_counts : null;
+          const curMode = ap.judgement_mode || (ec && Object.keys(ec).length ? 'counting' : 'defect');
+          const lblList = Array.from(new Set([
+            ...(Array.isArray(ap.labels) ? ap.labels : []),
+            ...(ec ? Object.keys(ec) : []),
+          ])).filter(Boolean);
+          onnxRulesWrap.style.display = 'block';
+          onnxRulesWrap.innerHTML = `
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:${lblList.length ? '8px' : '0'};">
+              <span style="font-size:11.5px;color:var(--text-2);font-weight:600;">ONNX 判定规则（无需手写 JSON）</span>
+              <select id="prop-onnx-jmode" style="width:auto;padding:3px 8px;font-size:11.5px;" onchange="document.getElementById('prop-onnx-counts-grid').style.display=this.value==='counting'?'grid':'none'">
+                <option value="counting" ${curMode === 'counting' ? 'selected' : ''}>部件计数模式（漏件 / 多件判 NG）</option>
+                <option value="defect" ${curMode === 'defect' ? 'selected' : ''}>瑕疵检出模式（检出任意目标判 NG）</option>
+              </select>
+            </div>
+            <div id="prop-onnx-counts-grid" style="display:${curMode === 'counting' ? 'grid' : 'none'};grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:6px;">
+              ${lblList.length ? lblList.map(lbl => `
+                <label class="tweak-field">
+                  <span>${escHtml(lbl)} 应检数量</span>
+                  <input type="number" min="0" step="1" data-ec-label="${escHtml(lbl)}" value="${ec && ec[lbl] !== undefined ? Number(ec[lbl]) : 1}" />
+                </label>`).join('') : '<span style="font-size:11px;color:var(--muted);">模型未声明类别清单，将按检出即 NG 判定。</span>'}
+            </div>`;
+        } else {
+          onnxRulesWrap.style.display = 'none';
+          onnxRulesWrap.innerHTML = '';
+        }
+      }
       document.getElementById('prop-tweak-grid').innerHTML = schema.map(f => {
         const val = ap[f.key] !== undefined ? ap[f.key] : f.default;
         if (f.type === 'bool') {
@@ -3371,6 +3452,7 @@ async function openProposalArtifact(propOrId) {
       }).join('');
     } else {
       tweakSec.style.display = 'none';
+      if (onnxRulesWrap) { onnxRulesWrap.style.display = 'none'; onnxRulesWrap.innerHTML = ''; }
     }
 
     document.getElementById('prop-code-pre').textContent = p.plugin_code || '';
@@ -3397,6 +3479,20 @@ async function retestActiveProposal() {
       else if (t === 'float') overrides[k] = parseFloat(el.value);
       else overrides[k] = parseInt(el.value);
     });
+    const jmodeEl = document.getElementById('prop-onnx-jmode');
+    if (jmodeEl) {
+      overrides.judgement_mode = jmodeEl.value;
+      if (jmodeEl.value === 'counting') {
+        const ec = {};
+        document.querySelectorAll('#prop-onnx-counts-grid [data-ec-label]').forEach(el => {
+          const v = parseInt(el.value);
+          if (!Number.isNaN(v) && v >= 0) ec[el.dataset.ecLabel] = v;
+        });
+        if (Object.keys(ec).length) overrides.expected_counts = ec;
+      } else {
+        overrides.expected_counts = null;
+      }
+    }
     const updated = await api(`/api/proposals/${AG.activeProposal.id}/retest`, {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({ overrides, notes: '人工微调参数复测' }),

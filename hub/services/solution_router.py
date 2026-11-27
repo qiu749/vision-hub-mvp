@@ -237,6 +237,7 @@ async def _claude_multimodal_route(intent: str, s0_res: dict, memories: list[dic
         disallowed_tools=["Bash", "Glob", "Grep", "Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch", "Agent", "Skill"],
         permission_mode="bypassPermissions",
         max_turns=3,
+        **agent_runner.get_claude_provider_options(),
     )
     saved_guard = os.environ.pop("CLAUDECODE", None)
     parts = []
@@ -286,7 +287,6 @@ def _draft_verify_and_self_fix(
     """Execute S2 (Draft Build) -> S3 (Deterministic Verifier) -> S4 (Bounded Self-Fix, max 2 retries)."""
     if epoch == 0:
         epoch = _PROPOSAL_EPOCH.get(proposal_id, 0)
-    t_budget_start = time.time()
     engine = get_scene(scene_type)
 
     # S2.1: If single-frame scene & no annotations yet, run VLM pre-annotation
@@ -302,11 +302,12 @@ def _draft_verify_and_self_fix(
     draft_zip_path = os.path.join(db.STORAGE_DIR, "packs", f"DRAFT_{model_code}_{proposal_id}_{int(time.time())}.zip")
     best_state = None
     cached_tmpl = None
+    verify_start = time.monotonic()
 
     for attempt in range(1, 4):  # 1 initial + up to MAX_RETRY=2 bounded self-corrections
         if _is_stale(proposal_id, epoch):
             return
-        if attempt > 1 and (time.time() - t_budget_start) > 90.0:
+        if attempt > 1 and (time.monotonic() - verify_start) > 90.0:
             _append_timeline(proposal_id, "self_fix", "有界自纠错保护", "done", "触发 90s 预算上限，保留最佳草案交人工审核")
             break
 

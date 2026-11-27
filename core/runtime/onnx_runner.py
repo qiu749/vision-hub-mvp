@@ -43,16 +43,17 @@ def _resolve_input_hw(shape) -> tuple[int, int, str]:
 def _guess_protocol(outputs_meta) -> str:
     if not outputs_meta:
         return "classifier"
-    out0 = outputs_meta[0]
-    shape = [int(d) if isinstance(d, (int, np.integer)) and int(d) > 0 else -1 for d in out0.shape]
-    if len(shape) == 4:
+    shapes = [[int(d) if isinstance(d, (int, np.integer)) and int(d) > 0 else -1 for d in o.shape] for o in outputs_meta]
+    has_3d = any(len(s) == 3 and (s[1] >= 5 or s[2] >= 5) for s in shapes)
+    has_4d_proto = any(len(s) == 4 and (s[1] >= 8 or s[3] >= 8) for s in shapes)
+    if len(shapes) >= 2 and has_3d and has_4d_proto:
+        return "yolo_seg"
+    if len(shapes[0]) == 4:
         return "anomaly_map"
-    if len(shape) == 3 and (shape[1] >= 5 or shape[2] >= 5):
+    if has_3d:
         return "yolo_det"
-    if len(outputs_meta) >= 2:
-        for o in outputs_meta:
-            if len(o.shape) == 4:
-                return "anomaly_map"
+    if any(len(s) == 4 for s in shapes):
+        return "anomaly_map"
     return "classifier"
 
 
@@ -107,7 +108,8 @@ class OnnxModelRunner:
         self.input_name = inp.name
         h, w, layout = _resolve_input_hw(inp.shape)
         self.spec = dict(spec or {})
-        self.protocol = self.spec.get("protocol") or _guess_protocol(outs)
+        raw_proto = (self.spec.get("protocol") or "").strip()
+        self.protocol = _guess_protocol(outs) if (not raw_proto or raw_proto == "auto") else raw_proto
         self.input_h = int(self.spec.get("input_h") or h)
         self.input_w = int(self.spec.get("input_w") or w)
         self.layout = self.spec.get("layout") or layout
@@ -190,20 +192,40 @@ class OnnxModelRunner:
                 "infer_ms": infer_ms,
             }
 
-        if self.protocol == "yolo_det":
-            raw = outs[0]
+        if self.protocol in ("yolo_det", "yolo_seg"):
+            det_arr = None
+            proto_arr = None
+            for arr in outs:
+                if arr.ndim == 3 and det_arr is None:
+                    det_arr = arr
+                elif arr.ndim == 4 and proto_arr is None:
+                    proto_arr = arr
+            raw = det_arr if det_arr is not None else outs[0]
             if raw.ndim == 3:
                 raw = raw[0]
-                if raw.shape[0] < raw.shape[1] and raw.shape[0] <= 128:
-                    raw = raw.T  # [N, 4+C]
+                if raw.shape[0] < raw.shape[1] and raw.shape[0] <= 256:
+                    raw = raw.T  # [N, 4+C(+nm)]
+
+            nm = 0
+            protos = None
+            if self.protocol == "yolo_seg" and proto_arr is not None:
+                p0 = proto_arr[0]  # [nm, mh, mw]
+                nm = int(p0.shape[0])
+                protos = p0
+
+            cols = raw.shape[1]
+            num_cls = max(1, cols - 4 - nm)
             sx = W / float(self.input_w)
             sy = H / float(self.input_h)
-            boxes, scores, cids = [], [], []
+            boxes, scores, cids, mask_coeffs = [], [], [], []
             for row in raw:
-                if row.shape[0] < 5:
+                if cols < 5:
                     continue
                 cx, cy, bw, bh = float(row[0]), float(row[1]), float(row[2]), float(row[3])
-                cls_scores = row[4:]
+                # Handle normalized [0..1] exports cleanly
+                if max(cx, cy, bw, bh) <= 1.5 and max(self.input_w, self.input_h) > 16:
+                    cx *= self.input_w; cy *= self.input_h; bw *= self.input_w; bh *= self.input_h
+                cls_scores = row[4 : 4 + num_cls]
                 cid = int(np.argmax(cls_scores))
                 sc = float(cls_scores[cid])
                 if sc < score_thresh:
@@ -215,22 +237,41 @@ class OnnxModelRunner:
                 boxes.append([x1, y1, max(1, x2 - x1), max(1, y2 - y1)])
                 scores.append(sc)
                 cids.append(cid)
+                if nm > 0:
+                    mask_coeffs.append(row[4 + num_cls : 4 + num_cls + nm])
             keep = cv2.dnn.NMSBoxes(boxes, scores, score_thresh, 0.45) if boxes else []
             keep_ids = keep.flatten().tolist() if len(keep) > 0 else []
             defects = []
+            seg_masks = []
             for k_i, idx in enumerate(keep_ids):
                 bx, by, bw, bh = boxes[idx]
                 cname = self.class_names[cids[idx]] if cids[idx] < len(self.class_names) else f"class_{cids[idx]}"
+                area = int(bw * bh)
+                if protos is not None and idx < len(mask_coeffs):
+                    coeff = mask_coeffs[idx].astype(np.float32)
+                    mh, mw = protos.shape[1], protos.shape[2]
+                    m_raw = np.tensordot(coeff, protos.astype(np.float32), axes=(0, 0))
+                    m_prob = 1.0 / (1.0 + np.exp(-np.clip(m_raw, -20.0, 20.0)))
+                    m_full = cv2.resize(m_prob, (W, H), interpolation=cv2.INTER_LINEAR)
+                    m_bin = np.zeros((H, W), dtype=np.uint8)
+                    m_bin[by : by + bh, bx : bx + bw] = (m_full[by : by + bh, bx : bx + bw] >= 0.5).astype(np.uint8) * 255
+                    seg_masks.append(m_bin)
+                    m_area = int((m_bin > 0).sum())
+                    if m_area > 0:
+                        area = m_area
                 defects.append({
                     "step": k_i + 1,
                     "region": cname,
                     "reason": f"ONNX 检出 {cname} (conf={scores[idx]:.2f})",
                     "score": round(scores[idx], 3),
-                    "area": int(bw * bh),
+                    "area": area,
                     "bbox": [bx, by, bx + bw, by + bh],
                 })
             top_sc = max(scores) if scores else 0.0
-            return {"overall": "NG" if defects else "PASS", "score": round(top_sc, 4), "defects": defects, "infer_ms": infer_ms}
+            res_out = {"overall": "NG" if defects else "PASS", "score": round(top_sc, 4), "defects": defects, "infer_ms": infer_ms}
+            if seg_masks:
+                res_out["seg_masks"] = seg_masks
+            return res_out
 
         # Default: classifier (single sigmoid score or softmax logits)
         vec = outs[0].reshape(-1).astype(np.float32)

@@ -7,6 +7,7 @@ Includes Online Frame Quality Gate (ENV_WARN) and Synthetic Scratch + Stain Anti
 """
 import os
 import time
+from collections import Counter
 import cv2
 import numpy as np
 
@@ -16,7 +17,10 @@ from core.scenes.terminal_wiring import _load_single_frame, _align_to_reference
 from core.scenes.base import SceneEngine, BaseInspectionSession, register_scene
 
 
-def _draw_surface_overlay(bgr: np.ndarray, zones: list[dict], defects: list[dict], heatmap: np.ndarray | None = None) -> np.ndarray:
+def _draw_surface_overlay(
+    bgr: np.ndarray, zones: list[dict], defects: list[dict], heatmap: np.ndarray | None = None,
+    box_color: tuple[int, int, int] = (68, 68, 239), seg_masks: list[np.ndarray] | None = None,
+) -> np.ndarray:
     vis = bgr.copy()
     if heatmap is not None and heatmap.shape[:2] == vis.shape[:2]:
         h_norm = np.clip(heatmap * 255.0, 0, 255).astype(np.uint8)
@@ -24,13 +28,23 @@ def _draw_surface_overlay(bgr: np.ndarray, zones: list[dict], defects: list[dict
         mask = (h_norm > 60)[:, :, None]
         vis = np.where(mask, cv2.addWeighted(vis, 0.58, cm, 0.42, 0), vis)
 
+    if seg_masks:
+        tint = np.zeros_like(vis)
+        tint[:, :] = box_color
+        for sm in seg_masks:
+            if sm is not None and sm.shape[:2] == vis.shape[:2]:
+                m_bool = sm > 0
+                vis = np.where(m_bool[:, :, None], cv2.addWeighted(vis, 0.65, tint, 0.35, 0), vis)
+                cnts, _ = cv2.findContours(sm, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                cv2.drawContours(vis, cnts, -1, box_color, 2)
+
     for z in zones:
         x1, y1, x2, y2 = [int(v) for v in z["bbox"]]
         cv2.rectangle(vis, (x1, y1), (x2, y2), (246, 130, 59), 1)
     for d in defects:
         x1, y1, x2, y2 = [int(v) for v in d.get("bbox", [0, 0, 10, 10])]
-        cv2.rectangle(vis, (x1, y1), (x2, y2), (68, 68, 239), 2)
-        cv2.putText(vis, d.get("region", "NG"), (x1, max(16, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (68, 68, 239), 2, cv2.LINE_AA)
+        cv2.rectangle(vis, (x1, y1), (x2, y2), box_color, 2)
+        cv2.putText(vis, d.get("region", "NG"), (x1, max(16, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.50, box_color, 2, cv2.LINE_AA)
     return vis
 
 
@@ -64,16 +78,38 @@ class _SurfaceDefectSession(BaseInspectionSession):
         # Mode A: ONNX Deep Learning Runtime
         if self.onnx_runner is not None:
             out = self.onnx_runner.infer(bgr, self.params)
-            defects = out["defects"]
-            heatmap = out.get("heatmap")
-            vis = _draw_surface_overlay(bgr, self.zones, defects, heatmap=heatmap)
+            detections = out["defects"]
+            defects = detections
+            overall = out["overall"]
+            box_color = (68, 68, 239)
+            metrics = {"mode": "onnx", "protocol": self.onnx_runner.protocol, "score": out["score"], "infer_ms": out["infer_ms"]}
+            expected_counts = self.params.get("expected_counts")
+            if expected_counts is not None:
+                counts = Counter(item["region"] for item in detections)
+                labels = dict.fromkeys((*expected_counts, *counts))
+                defects = []
+                for label in labels:
+                    expected, actual = expected_counts.get(label, 0), counts[label]
+                    if actual != expected:
+                        defects.append({
+                            "step": 1, "region": label, "expected_count": expected, "detected_count": actual,
+                            "reason": f"{label} 应有 {expected} 个，检出 {actual} 个",
+                        })
+                overall = "NG" if defects else "PASS"
+                box_color = (73, 190, 97)
+                metrics.update(expected_counts=expected_counts, detected_counts={label: counts[label] for label in labels}, detections=detections)
+
+            vis = _draw_surface_overlay(
+                bgr, self.zones, detections, heatmap=out.get("heatmap"),
+                box_color=box_color, seg_masks=out.get("seg_masks"),
+            )
             overview = np.hstack([self.ref_bgr, cv2.resize(vis, (self.ref_bgr.shape[1], self.ref_bgr.shape[0]))]) if self.ref_bgr is not None else vis
             total_ms = round((time.time() - t0) * 1000.0, 1)
             self.last_res = {
-                "overall": out["overall"], "ng_count": len(defects), "checked_steps": 1,
+                "overall": overall, "ng_count": len(defects), "checked_steps": 1,
                 "defects": defects, "ng_cards": [], "overview_bgr": overview,
                 "angle_deg": 0.0, "ecc": 1.0, "total_ms": total_ms,
-                "metrics": {"mode": "onnx", "protocol": self.onnx_runner.protocol, "score": out["score"], "infer_ms": out["infer_ms"]},
+                "metrics": metrics,
             }
             return {
                 "vis_bgr": vis, "step": 1, "total_steps": 1,
@@ -262,6 +298,47 @@ class SurfaceDefectScene(SceneEngine):
                 "angle_deg": ra["angle_deg"], "ecc": ra["ecc"], "total_ms": ra["total_ms"],
                 "passed": ra["overall"] == "PASS", "critical": False, "overview_rel": _sv("fp", ra["overview_bgr"]),
             })
+
+        # ONNX Mode Guard Matrix (Baseline Good + Brightness Drift + Synthetic Missing-Part / Defect Redline)
+        if cand_pack.get("onnx_runner") is not None:
+            r_ref = _run_one(ref_bgr)
+            matrix.append({
+                "key": "onnx_ref", "group": "良品稳健", "label": "基准样图 ONNX 实测",
+                "expected": "PASS", "before": "PASS", "actual": r_ref["overall"],
+                "ng_count": r_ref["ng_count"], "checked_steps": 1,
+                "angle_deg": 0.0, "ecc": 1.0, "total_ms": r_ref["total_ms"],
+                "passed": r_ref["overall"] == "PASS", "critical": True, "overview_rel": _sv("onnx_ref", r_ref["overview_bgr"]),
+            })
+            dark_img = np.clip(ref_bgr.astype(np.float32) * 0.86, 0, 255).astype(np.uint8)
+            r_dk = _run_one(dark_img)
+            matrix.append({
+                "key": "brightness", "group": "良品稳健", "label": "暗光波动 -14%",
+                "expected": "PASS", "before": "PASS", "actual": r_dk["overall"],
+                "ng_count": r_dk["ng_count"], "checked_steps": 1,
+                "angle_deg": 0.0, "ecc": 1.0, "total_ms": r_dk["total_ms"],
+                "passed": r_dk["overall"] == "PASS", "critical": True, "overview_rel": _sv("onnx_dark", r_dk["overview_bgr"]),
+            })
+            exp_counts = cand_pack.get("params", {}).get("expected_counts")
+            dets = (r_ref.get("metrics") or {}).get("detections") or []
+            if exp_counts is not None and dets:
+                miss_img = ref_bgr.copy()
+                bx1, by1, bx2, by2 = [int(v) for v in dets[0]["bbox"]]
+                pad = 6
+                py1, py2 = max(0, by1 - pad), min(H, by2 + pad)
+                px1, px2 = max(0, bx1 - pad), min(W, bx2 + pad)
+                border_color = tuple(int(c) for c in np.median(ref_bgr[max(0, py1 - 8):min(H, py1 + 2), px1:px2].reshape(-1, 3), axis=0)) if py1 > 4 else (45, 75, 45)
+                cv2.rectangle(miss_img, (px1, py1), (px2, py2), border_color, -1)
+                r_miss = _run_one(miss_img)
+                matrix.append({
+                    "key": "onnx_missing", "group": "防漏检红线",
+                    "label": f"模拟缺件抹除 ({dets[0].get('region', '目标')})",
+                    "expected": "NG", "before": "拦截",
+                    "actual": "拦截" if r_miss["overall"] == "NG" else "漏检(PASS)",
+                    "ng_count": r_miss["ng_count"], "checked_steps": 1,
+                    "angle_deg": 0.0, "ecc": 1.0, "total_ms": r_miss["total_ms"],
+                    "passed": r_miss["overall"] == "NG", "critical": True, "overview_rel": _sv("onnx_miss", r_miss["overview_bgr"]),
+                })
+            return matrix
 
         # 1. Brightness drop -14%
         dark_img = np.clip(ref_bgr.astype(np.float32) * 0.86, 0, 255).astype(np.uint8)

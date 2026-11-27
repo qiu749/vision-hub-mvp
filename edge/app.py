@@ -322,6 +322,7 @@ def _serialize_station(st: StationState) -> dict:
             "lkg_pack_id": st.lkg_pack_id,
             "scene_type": (manifest.get("scene_type", "led_marquee") if manifest else "led_marquee"),
             "input_mode": (manifest.get("input_mode", "video_stream") if manifest else "video_stream"),
+            "expected_counts": st.loaded_pack["params"].get("expected_counts") if st.loaded_pack else None,
             "manifest": manifest,
             "preview_b64": preview_b64,
             "last_sync_msg": st.last_sync_msg,
@@ -1139,6 +1140,7 @@ def _report_final_to_hub(st: StationState, pack: dict, res: dict, sn: str, video
         "angle_deg": res["angle_deg"],
         "total_ms": res["total_ms"],
         "defects": res["defects"],
+        "metrics": payload["metrics"],
         "overview_jpg_b64": ov_b64,
         "ng_cards_b64": cards_b64,
         "hub_reported": hub_ok,
@@ -1154,6 +1156,24 @@ def _apply_tilt(raw: np.ndarray) -> np.ndarray:
     return cv2.warpAffine(raw, M, (w, h), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0))
 
 
+def _inspection_frame_message(out: dict, *, auto_done: bool, **progress) -> dict:
+    _, buf = cv2.imencode(".jpg", out["vis_bgr"], [cv2.IMWRITE_JPEG_QUALITY, 75])
+    return {
+        "type": "frame",
+        "jpg_b64": base64.b64encode(buf.tobytes()).decode("ascii"),
+        "state": out.get("state", out.get("status", "OK")),
+        "step": out["step"],
+        "total_steps": out["total_steps"],
+        "ng_count": out["ng_count"],
+        "aligned": out.get("aligned", False),
+        "angle_deg": out["angle_deg"],
+        "ecc": out["ecc"],
+        "events": [{"status": "NG", **event} for event in out["events"]],
+        "auto_done": auto_done,
+        **progress,
+    }
+
+
 @app.websocket("/ws/hikvision_stream")
 async def ws_hikvision_stream(ws: WebSocket):
     """
@@ -1162,6 +1182,7 @@ async def ws_hikvision_stream(ws: WebSocket):
     """
     await ws.accept()
     reader = None
+    writer = None
     try:
         cfg = await ws.receive_json()
         st = get_station(cfg.get("station_id", "STATION-01"))
@@ -1231,6 +1252,7 @@ async def ws_hikvision_stream(ws: WebSocket):
 
         # Inspect mode: feed every frame from network stream into scene-appropriate inspection session
         scene_type = pack["manifest"].get("scene_type", "led_marquee")
+        single_frame = pack["manifest"].get("input_mode") == "single_frame"
         session = get_scene(scene_type).create_session(pack, fps=fps)
         send_every = max(1, int(round(fps / 18.0)))
         idx = 0
@@ -1248,26 +1270,13 @@ async def ws_hikvision_stream(ws: WebSocket):
                     writer.write(frm)
 
             out = await asyncio.to_thread(session.process_frame, frm)
-            should_push = (idx % send_every == 0) or len(out["events"]) > 0 or out["auto_done"]
+            auto_done = single_frame or out.get("auto_done", False)
+            should_push = (idx % send_every == 0) or out["events"] or auto_done
             if should_push:
-                _, buf = cv2.imencode(".jpg", out["vis_bgr"], [cv2.IMWRITE_JPEG_QUALITY, 75])
-                await ws.send_json({
-                    "type": "frame",
-                    "jpg_b64": base64.b64encode(buf.tobytes()).decode("ascii"),
-                    "frame_idx": idx,
-                    "total_frames": 0,
-                    "state": out["state"],
-                    "step": out["step"],
-                    "total_steps": out["total_steps"],
-                    "ng_count": out["ng_count"],
-                    "aligned": out["aligned"],
-                    "angle_deg": out["angle_deg"],
-                    "ecc": out["ecc"],
-                    "events": out["events"],
-                })
+                await ws.send_json(_inspection_frame_message(out, auto_done=auto_done, frame_idx=idx, total_frames=0))
                 await check_stop()
 
-            if out["auto_done"]:
+            if auto_done:
                 break
 
             frm = await asyncio.to_thread(reader.read)
@@ -1276,6 +1285,7 @@ async def ws_hikvision_stream(ws: WebSocket):
 
         if writer is not None:
             writer.release()
+            writer = None
         reader.release()
         reader = None
         final_res = await asyncio.to_thread(session.finalize)
@@ -1289,6 +1299,8 @@ async def ws_hikvision_stream(ws: WebSocket):
         except Exception:
             pass
     finally:
+        if writer is not None:
+            writer.release()
         if reader is not None:
             reader.release()
 
@@ -1297,6 +1309,7 @@ async def ws_hikvision_stream(ws: WebSocket):
 async def ws_stream_video(ws: WebSocket):
     """Real-time play-while-inspecting WebSocket for desktop or uploaded video files."""
     await ws.accept()
+    cap = None
     try:
         cfg = await ws.receive_json()
         st = get_station(cfg.get("station_id", "STATION-01"))
@@ -1318,10 +1331,14 @@ async def ws_stream_video(ws: WebSocket):
             return
 
         cap = cv2.VideoCapture(vpath)
+        if not cap.isOpened():
+            await ws.send_json({"type": "error", "msg": f"无法打开视频文件：{filename}"})
+            return
         fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
 
         scene_type = pack["manifest"].get("scene_type", "led_marquee")
+        single_frame = pack["manifest"].get("input_mode") == "single_frame"
+        total_frames = 1 if single_frame else int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         session = get_scene(scene_type).create_session(pack, fps=fps)
         send_every = max(1, int(round(fps / 20.0)))
         frame_interval = (1.0 / max(10.0, fps)) / max(0.25, speed)
@@ -1352,31 +1369,21 @@ async def ws_stream_video(ws: WebSocket):
             t_proc = time.time()
             out = await asyncio.to_thread(session.process_frame, raw)
 
-            should_push = (idx % send_every == 0) or len(out["events"]) > 0
+            should_push = single_frame or (idx % send_every == 0) or out["events"]
             if should_push:
-                _, buf = cv2.imencode(".jpg", out["vis_bgr"], [cv2.IMWRITE_JPEG_QUALITY, 75])
-                await ws.send_json({
-                    "type": "frame",
-                    "jpg_b64": base64.b64encode(buf.tobytes()).decode("ascii"),
-                    "frame_idx": idx,
-                    "total_frames": total_frames,
-                    "state": out["state"],
-                    "step": out["step"],
-                    "total_steps": out["total_steps"],
-                    "ng_count": out["ng_count"],
-                    "aligned": out["aligned"],
-                    "angle_deg": out["angle_deg"],
-                    "ecc": out["ecc"],
-                    "events": out["events"],
-                })
+                await ws.send_json(_inspection_frame_message(out, auto_done=single_frame, frame_idx=idx, total_frames=total_frames))
                 await check_stop()
+            if single_frame:
+                break
 
             elapsed = time.time() - t_proc
             wait_s = frame_interval - elapsed
             if wait_s > 0.002:
                 await asyncio.sleep(min(wait_s, 0.06))
 
-        cap.release()
+        if idx == 0 and not stop_requested:
+            await ws.send_json({"type": "error", "msg": f"视频没有可读画面：{filename}"})
+            return
         final_res = await asyncio.to_thread(session.finalize)
         final_msg = await asyncio.to_thread(_report_final_to_hub, st, pack, final_res, sn, vpath)
         await ws.send_json(final_msg)
@@ -1387,6 +1394,9 @@ async def ws_stream_video(ws: WebSocket):
             await ws.send_json({"type": "error", "msg": str(e)})
         except Exception:
             pass
+    finally:
+        if cap is not None:
+            cap.release()
 
 
 @app.websocket("/ws/live_camera")
@@ -1395,6 +1405,7 @@ async def ws_live_camera(ws: WebSocket):
     await ws.accept()
     session = None
     pack = None
+    single_frame = False
     st = STATIONS["STATION-01"]
     sn = ""
     try:
@@ -1411,12 +1422,14 @@ async def ws_live_camera(ws: WebSocket):
                     continue
                 sn = msg.get("sn", "")
                 fps = float(msg.get("fps", 15.0))
-                init_bg = None
-                if msg.get("bg_jpg_b64"):
-                    arr = np.frombuffer(base64.b64decode(msg["bg_jpg_b64"]), dtype=np.uint8)
-                    init_bg = cv2.imdecode(arr, cv2.IMREAD_COLOR)
                 scene_type = pack["manifest"].get("scene_type", "led_marquee")
-                session = get_scene(scene_type).create_session(pack, fps=fps, initial_bg=init_bg)
+                single_frame = pack["manifest"].get("input_mode") == "single_frame"
+                scene = get_scene(scene_type)
+                session_options = {}
+                if scene_type == "led_marquee" and msg.get("bg_jpg_b64"):
+                    arr = np.frombuffer(base64.b64decode(msg["bg_jpg_b64"]), dtype=np.uint8)
+                    session_options["initial_bg"] = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                session = scene.create_session(pack, fps=fps, **session_options)
                 await ws.send_json({"type": "started", "total_steps": len(pack.get("steps") or pack.get("slots") or []) or 1})
 
             elif mtype == "frame" and session is not None:
@@ -1425,21 +1438,9 @@ async def ws_live_camera(ws: WebSocket):
                 if frame_bgr is None:
                     continue
                 out = await asyncio.to_thread(session.process_frame, frame_bgr)
-                _, buf = cv2.imencode(".jpg", out["vis_bgr"], [cv2.IMWRITE_JPEG_QUALITY, 75])
-                await ws.send_json({
-                    "type": "frame",
-                    "jpg_b64": base64.b64encode(buf.tobytes()).decode("ascii"),
-                    "state": out["state"],
-                    "step": out["step"],
-                    "total_steps": out["total_steps"],
-                    "ng_count": out["ng_count"],
-                    "aligned": out["aligned"],
-                    "angle_deg": out["angle_deg"],
-                    "ecc": out["ecc"],
-                    "events": out["events"],
-                    "auto_done": out["auto_done"],
-                })
-                if out["auto_done"]:
+                auto_done = single_frame or out.get("auto_done", False)
+                await ws.send_json(_inspection_frame_message(out, auto_done=auto_done))
+                if auto_done:
                     final_res = await asyncio.to_thread(session.finalize)
                     final_msg = await asyncio.to_thread(_report_final_to_hub, st, pack, final_res, sn)
                     await ws.send_json(final_msg)

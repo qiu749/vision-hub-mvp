@@ -418,6 +418,8 @@ STATION_IDS.forEach((sid, idx) => {
     camTimer: null,
     lastPackId: null,
     manifest: null,
+    singleFrame: false,
+    componentCount: null,
     defaultIp: ip,
     hikUrl: `rtsp://admin:12345@${ip}:554/Streaming/Channels/101`,
   };
@@ -462,15 +464,15 @@ function buildDetectDOM() {
           <div class="vb-sub" id="v-sub-${sid}">就绪</div>
         </div>
         <div class="vb-metrics">
-          <div class="vb-m"><div class="ml">步进</div><div class="mv" id="m-step-${sid}">0 / 0</div></div>
-          <div class="vb-m"><div class="ml">摆正</div><div class="mv" id="m-ang-${sid}">-</div></div>
+          <div class="vb-m"><div class="ml" id="m-step-label-${sid}">步进</div><div class="mv" id="m-step-${sid}">0 / 0</div></div>
+          <div class="vb-m"><div class="ml" id="m-ang-label-${sid}">摆正</div><div class="mv" id="m-ang-${sid}">-</div></div>
           <div class="vb-m"><div class="ml">NG</div><div class="mv" id="m-ng-${sid}">0</div></div>
         </div>
       </div>
 
       <div class="vp-head">
         <span>实时画面</span>
-        <div class="vp-legend">
+        <div class="vp-legend" id="vp-legend-${sid}">
           <span><i class="lg-dot" style="background:#22c55e;"></i>正常</span>
           <span><i class="lg-dot" style="background:#ef4444;"></i>死灯/错序</span>
           <span><i class="lg-dot" style="background:#facc15;"></i>串亮</span>
@@ -583,7 +585,7 @@ function onSrcChange(sid, val) {
   document.getElementById(`desk-vid-${sid}`).style.display = val === 'desktop' ? 'block' : 'none';
   document.getElementById(`up-vid-${sid}`).style.display = val === 'upload' ? 'block' : 'none';
   document.getElementById(`hik-badge-${sid}`).style.display = val === 'hikvision' ? 'block' : 'none';
-  document.getElementById(`play-speed-${sid}`).style.display = val === 'desktop' ? 'block' : 'none';
+  document.getElementById(`play-speed-${sid}`).style.display = val === 'desktop' && !ST[sid].singleFrame ? 'block' : 'none';
   updateHikBadge(sid);
 }
 
@@ -921,6 +923,10 @@ async function startRun(sid) {
   document.getElementById(`v-big-${sid}`).style.color = '#60a5fa';
   document.getElementById(`v-sub-${sid}`).textContent = '实时检测中';
   document.getElementById(`m-ng-${sid}`).textContent = '0';
+  if (s.componentCount !== null) {
+    document.getElementById(`m-step-${sid}`).textContent = `– / ${s.componentCount}`;
+    document.getElementById(`m-ang-${sid}`).textContent = '-';
+  }
 
   const sn = document.getElementById(`sn-${sid}`).value;
   const tilt = document.getElementById(`tilt-${sid}`).checked;
@@ -1016,8 +1022,10 @@ function onWsMsg(sid, d) {
   }
   if (d.type === 'frame') {
     document.getElementById(`live-img-${sid}`).src = 'data:image/jpeg;base64,' + d.jpg_b64;
-    document.getElementById(`m-step-${sid}`).textContent = `${d.step} / ${d.total_steps}`;
-    document.getElementById(`m-ang-${sid}`).textContent = d.aligned ? `${d.angle_deg>=0?'+':''}${d.angle_deg}°` : '追踪中';
+    if (ST[sid].componentCount === null) {
+      document.getElementById(`m-step-${sid}`).textContent = `${d.step} / ${d.total_steps}`;
+      document.getElementById(`m-ang-${sid}`).textContent = d.aligned ? `${d.angle_deg>=0?'+':''}${d.angle_deg}°` : '追踪中';
+    }
     document.getElementById(`m-ng-${sid}`).textContent = d.ng_count;
     document.getElementById(`m-ng-${sid}`).style.color = d.ng_count > 0 ? 'var(--red)' : 'var(--text)';
     if (d.total_frames) document.getElementById(`prog-${sid}`).style.width = Math.min(100, d.frame_idx * 100 / d.total_frames).toFixed(1) + '%';
@@ -1042,7 +1050,14 @@ function onWsMsg(sid, d) {
     document.getElementById(`v-big-${sid}`).textContent = ok ? 'PASS' : (warn ? 'ENV WARN' : `NG (${d.ng_count})`);
     document.getElementById(`v-big-${sid}`).style.color = ok ? '#34d399' : (warn ? '#fbbf24' : '#f87171');
     document.getElementById(`v-sub-${sid}`).textContent = `${d.sn} · ${d.model_code} ${d.pack_version} · ${warn ? '环境异常(不计良率)' : (d.hub_reported ? '已上报' : '离线队列待补报')}`;
-    document.getElementById(`m-ang-${sid}`).textContent = `${d.angle_deg>=0?'+':''}${d.angle_deg}°`;
+    if (d.metrics?.detected_counts) {
+      const actual = Object.values(d.metrics.detected_counts).reduce((sum, count) => sum + count, 0);
+      const expected = Object.values(d.metrics.expected_counts).reduce((sum, count) => sum + count, 0);
+      document.getElementById(`m-step-${sid}`).textContent = `${actual} / ${expected}`;
+      document.getElementById(`m-ang-${sid}`).textContent = `${d.metrics.infer_ms.toFixed(1)} ms`;
+    } else if (ST[sid].componentCount === null) {
+      document.getElementById(`m-ang-${sid}`).textContent = `${d.angle_deg>=0?'+':''}${d.angle_deg}°`;
+    }
     document.getElementById(`m-ng-${sid}`).textContent = d.ng_count;
     if (d.overview_jpg_b64) {
       document.getElementById(`live-img-${sid}`).src = 'data:image/jpeg;base64,' + d.overview_jpg_b64;
@@ -1131,8 +1146,11 @@ async function loadLocalRecords() {
 
 async function loadDesktop() {
   desktopList = await (await fetch('/api/desktop_videos')).json();
-  const opts = desktopList.map(v => `<option value="${v.filename}">${v.filename}</option>`).join('');
-  STATION_IDS.forEach(sid => { const el = document.getElementById(`desk-vid-${sid}`); if (el) el.innerHTML = opts; });
+  STATION_IDS.forEach(sid => {
+    const el = document.getElementById(`desk-vid-${sid}`);
+    el.replaceChildren(...desktopList.map(v => new Option(v.filename, v.filename)));
+    if (sid === urlSt && desktopList.some(v => v.filename === urlSample)) el.value = urlSample;
+  });
 }
 
 const SCENE_NAMES = { led_marquee: '跑马灯', terminal_wiring: '端子插序', surface_defect: '外观检测' };
@@ -1150,9 +1168,16 @@ async function pollStatus() {
       document.getElementById(`shift-${sid}`).textContent = `本班次 ${s.total_run} · 良率 ${yr}`;
       if (s.manifest) {
         ST[sid].manifest = s.manifest;
-        const scLabel = SCENE_NAMES[s.scene_type] || s.scene_type || '视觉';
-        const unit = s.input_mode === 'single_frame' ? `${s.manifest.step_count}区` : `${s.manifest.step_count}步`;
+        ST[sid].singleFrame = s.input_mode === 'single_frame';
+        ST[sid].componentCount = s.expected_counts ? Object.values(s.expected_counts).reduce((sum, count) => sum + count, 0) : null;
+        const countMode = ST[sid].componentCount !== null;
+        const scLabel = countMode ? '元件计数' : SCENE_NAMES[s.scene_type] || s.scene_type || '视觉';
+        const unit = countMode ? `${ST[sid].componentCount} 个` : (ST[sid].singleFrame ? `${s.manifest.step_count}区` : `${s.manifest.step_count}步`);
         document.getElementById(`pack-${sid}`).textContent = `${s.manifest.model_code} ${s.manifest.version} · ${scLabel} · ${unit}`;
+        document.getElementById(`m-step-label-${sid}`).textContent = countMode ? '元件' : '步进';
+        document.getElementById(`m-ang-label-${sid}`).textContent = countMode ? '推理' : '摆正';
+        document.getElementById(`vp-legend-${sid}`).style.display = s.scene_type === 'led_marquee' ? '' : 'none';
+        document.getElementById(`play-speed-${sid}`).style.display = ST[sid].mode === 'desktop' && !ST[sid].singleFrame ? 'block' : 'none';
         if (ST[sid].lastPackId !== null && ST[sid].lastPackId !== s.loaded_pack_id) {
           toast(`${sid} 已热切换算法: ${s.manifest.model_code} ${s.manifest.version}`);
         }
@@ -1164,8 +1189,10 @@ async function pollStatus() {
 
 buildDetectDOM();
 buildCaptureDOM();
-const urlSt = new URLSearchParams(location.search).get('station');
-if (urlSt && STATION_IDS.includes(urlSt.toUpperCase())) setLayout(urlSt.toUpperCase());
+const pageParams = new URLSearchParams(location.search);
+const urlSt = (pageParams.get('station') || '').toUpperCase();
+const urlSample = pageParams.get('sample');
+if (STATION_IDS.includes(urlSt)) setLayout(urlSt);
 
 loadDesktop();
 pollStatus();
