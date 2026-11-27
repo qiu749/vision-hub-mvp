@@ -52,50 +52,49 @@ _COLOR_MAP = {
     "绿": "green", "橙": "orange", "灰": "gray", "银": "silver", "金": "gold", "棕": "brown",
 }
 _PART_MAP = {
-    "接插件": "electrical connector socket",
-    "连接器": "electrical connector",
+    "接插件": "connector",
+    "连接器": "connector",
     "插槽": "connector socket",
     "插头": "plug connector",
-    "端子": "terminal block connector",
+    "端子": "terminal block",
     "排针": "pin header",
-    "蜂鸣器": "round black buzzer",
-    "电容": "capacitor component",
-    "电阻": "resistor component",
-    "芯片": "IC chip",
-    "屏蔽罩": "metal shield cover",
-    "硅胶垫": "thermal silicone pad",
+    "蜂鸣器": "buzzer",
+    "电容": "capacitor",
+    "电阻": "resistor",
+    "芯片": "chip",
+    "屏蔽罩": "metal shield",
+    "硅胶垫": "silicone pad",
     "导热垫": "thermal pad",
-    "贴纸": "adhesive label sticker",
+    "贴纸": "sticker",
     "线束": "wire harness",
-    "导线": "insulated wire",
-    "螺丝": "metal screw",
+    "导线": "wire",
+    "螺丝": "screw",
     "焊点": "solder joint",
-    "灯珠": "LED bead",
-    "划痕": "surface scratch defect",
-    "污渍": "surface stain spot",
-    "脏污": "surface dirt stain",
-    "缺件": "missing component area",
-    "异物": "foreign debris object",
+    "灯珠": "LED",
+    "划痕": "scratch",
+    "污渍": "stain",
+    "脏污": "dirt spot",
+    "缺件": "missing component",
+    "异物": "foreign object",
 }
 
 
 def auto_translate_label_to_prompt(name: str) -> str:
-    """Translate a Chinese industrial target name into a concise SAM3 visual English phrase."""
+    """Translate a Chinese industrial target name into a concise 2-3 word SAM3 visual English phrase."""
     txt = (name or "").strip()
     if not txt:
-        return "industrial component"
+        return "component"
     if all(ord(ch) < 128 for ch in txt):
         return txt[:100]
     colors = [en for zh, en in _COLOR_MAP.items() if zh in txt]
     parts = [en for zh, en in _PART_MAP.items() if zh in txt]
     if parts:
-        phrase = " ".join(dict.fromkeys(colors + parts))
-        if "pcb" not in phrase.lower() and not any(k in txt for k in _DEFECT_KEYWORDS):
-            phrase = f"small {phrase} on circuit board"
+        # Concise 2-3 word concepts outperform long sentences on SAM3 dramatically
+        phrase = " ".join(dict.fromkeys(colors[:1] + parts[:1]))
         return phrase[:100]
     if colors:
-        return f"small {' '.join(colors)} electronic component on circuit board"[:100]
-    return "electronic component on circuit board"
+        return f"{colors[0]} component"
+    return "electronic component"
 
 
 def infer_judgement_mode(labels: list[str]) -> str:
@@ -256,7 +255,11 @@ def _public(job, state):
     ann_prog = state.get("annotation_progress") or {}
     tot_ann = int(ann_prog.get("total") or 0)
     no_tgt = int(ann_prog.get("noTargets") or 0)
-    no_targets_alert = (tot_ann > 0 and (no_tgt / float(tot_ann)) > 0.30)
+    no_targets_alert = (
+        job["status"] not in ("pilot_annotating", "pilot_ready")
+        and tot_ann > 0
+        and (no_tgt / float(tot_ann)) > 0.30
+    )
     pilot_retries = int(state.get("pilot_retry_count") or 0)
     return {
         "id": job["id"],
@@ -476,6 +479,15 @@ def refine_pilot_prompts(job_id: int, updated_prompts: dict) -> dict:
         pilot_fid = state.get("pilot_file_id")
         if pilot_fid is not None:
             state["attempted"] = [fid for fid in state.get("attempted", []) if fid != pilot_fid]
+            if state.get("project_id"):
+                try:
+                    _client(state).json("POST", "/api/annotations/clear", json={
+                        "projectId": state["project_id"],
+                        "fileIds": [pilot_fid],
+                        "mode": "all",
+                    })
+                except Exception:
+                    pass
         state.pop("batch", None)
         _save(job, state, "queued", f"第 {retries + 1} 轮改写提示词，正在重跑单张试标")
         return _public(job, state)
@@ -566,7 +578,7 @@ def _batch_tasks(client, project_id):
 
 
 def _render_pilot_preview(client, job, state, pilot_file: dict) -> tuple[str, int | None]:
-    """Best-effort fetch pilot annotations from MaskFlow and render overlay JPG for Hub right pane + Agent Read."""
+    """Fetch pilot annotations from MaskFlow (/api/annotations/file/{id}) and render overlay JPG for Hub + Agent Read."""
     samples = _samples(state)
     local_img = next((p for p in samples if p.name == pilot_file.get("name")), samples[0] if samples else None)
     if not local_img or not local_img.is_file():
@@ -575,35 +587,87 @@ def _render_pilot_preview(client, job, state, pilot_file: dict) -> tuple[str, in
     if bgr is None:
         return "", None
     H, W = bgr.shape[:2]
-    scale = min(1.0, 960.0 / max(1, W))
+    scale = min(1.0, 1080.0 / max(1, W))
     vis = cv2.resize(bgr, (int(W * scale), int(H * scale)), interpolation=cv2.INTER_AREA) if scale < 1.0 else bgr.copy()
     vH, vW = vis.shape[:2]
     box_count = None
+    palette = [
+        (73, 190, 97),   # green
+        (245, 158, 11),  # amber-blue BGR
+        (56, 189, 248),  # sky/gold
+        (168, 85, 247),  # violet
+        (96, 165, 250),  # coral
+    ]
     try:
         fid = quote(str(pilot_file["id"]), safe="")
-        ann_resp = client.json("GET", f"/api/files/{fid}/annotations")
-        anns = ann_resp.get("annotations") or ann_resp.get("items") or []
+        ann_resp = None
+        for route in (f"/api/annotations/file/{fid}", f"/api/files/{fid}/annotations"):
+            try:
+                ann_resp = client.json("GET", route)
+                break
+            except Exception:
+                continue
+        anns = []
+        if isinstance(ann_resp, dict):
+            nested = ann_resp.get("annotation")
+            if isinstance(nested, dict) and isinstance(nested.get("annotations"), list):
+                anns = nested["annotations"]
+            elif isinstance(ann_resp.get("annotations"), list):
+                anns = ann_resp["annotations"]
+            elif isinstance(ann_resp.get("items"), list):
+                anns = ann_resp["items"]
         box_count = len(anns)
+        overlay = vis.copy()
+        cls_counts: Counter[str] = Counter()
         for a in anns:
-            lbl = str(a.get("label") or a.get("category") or "target")
+            cid = int(a.get("classId") or 0)
+            color = palette[cid % len(palette)]
+            lbl = str(a.get("label") or a.get("category") or f"class_{cid}")
+            cls_counts[lbl] += 1
+            conf = a.get("confidence", a.get("score"))
+            seg = a.get("segment")
+            if isinstance(seg, list) and len(seg) >= 6:
+                pts = []
+                for idx in range(0, len(seg) - 1, 2):
+                    px, py = float(seg[idx]), float(seg[idx + 1])
+                    if px <= 1.05 and py <= 1.05:
+                        px, py = px * vW, py * vH
+                    else:
+                        px, py = px * scale, py * scale
+                    pts.append([int(round(px)), int(round(py))])
+                if len(pts) >= 3:
+                    poly = np.array(pts, dtype=np.int32).reshape((-1, 1, 2))
+                    cv2.fillPoly(overlay, [poly], color)
             bb = a.get("bbox") or a.get("box")
-            if isinstance(bb, list) and len(bb) == 4:
-                x1, y1, w_or_x2, h_or_y2 = [float(v) for v in bb]
-                # Handle normalized [0..1] vs pixel xywh/xyxy
-                if max(x1, y1, w_or_x2, h_or_y2) <= 1.05:
-                    x1, y1, w_or_x2, h_or_y2 = x1 * vW, y1 * vH, w_or_x2 * vW, h_or_y2 * vH
+            x1 = y1 = x2 = y2 = None
+            if isinstance(bb, dict) and all(k in bb for k in ("cx", "cy", "width", "height")):
+                cx, cy = float(bb["cx"]) * vW, float(bb["cy"]) * vH
+                bw, bh = float(bb["width"]) * vW, float(bb["height"]) * vH
+                x1, y1, x2, y2 = cx - bw / 2.0, cy - bh / 2.0, cx + bw / 2.0, cy + bh / 2.0
+            elif isinstance(bb, list) and len(bb) == 4:
+                bx1, by1, bw_or_x2, bh_or_y2 = [float(v) for v in bb]
+                if max(bx1, by1, bw_or_x2, bh_or_y2) <= 1.05:
+                    bx1, by1, bw_or_x2, bh_or_y2 = bx1 * vW, by1 * vH, bw_or_x2 * vW, bh_or_y2 * vH
                 else:
-                    x1, y1, w_or_x2, h_or_y2 = x1 * scale, y1 * scale, w_or_x2 * scale, h_or_y2 * scale
-                x2 = w_or_x2 if w_or_x2 > x1 else x1 + w_or_x2
-                y2 = h_or_y2 if h_or_y2 > y1 else y1 + h_or_y2
-                cv2.rectangle(vis, (int(x1), int(y1)), (int(x2), int(y2)), (73, 190, 97), 2)
-                cv2.putText(vis, lbl[:18], (int(x1), max(16, int(y1) - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (73, 190, 97), 2, cv2.LINE_AA)
+                    bx1, by1, bw_or_x2, bh_or_y2 = bx1 * scale, by1 * scale, bw_or_x2 * scale, bh_or_y2 * scale
+                x1, y1 = bx1, by1
+                x2 = bw_or_x2 if bw_or_x2 > x1 else x1 + bw_or_x2
+                y2 = bh_or_y2 if bh_or_y2 > y1 else y1 + bh_or_y2
+            if x1 is not None:
+                ix1, iy1, ix2, iy2 = max(0, int(x1)), max(0, int(y1)), min(vW - 1, int(x2)), min(vH - 1, int(y2))
+                cv2.rectangle(vis, (ix1, iy1), (ix2, iy2), color, 2)
+                tag = f"C{cid}" + (f" {float(conf):.2f}" if isinstance(conf, (int, float)) else "")
+                cv2.putText(vis, tag, (ix1, max(14, iy1 - 3)), cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1, cv2.LINE_AA)
+        cv2.addWeighted(overlay, 0.25, vis, 0.75, 0, vis)
+        summary_bar = f"SAM3 Pilot: {box_count} targets"
+        cv2.rectangle(vis, (8, 8), (240, 34), (15, 23, 42), -1)
+        cv2.putText(vis, summary_bar, (16, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (134, 239, 172), 1, cv2.LINE_AA)
     except Exception:
         pass
     rel = f"previews/PILOT_j{job['id']}_r{state.get('pilot_retry_count', 0)}.jpg"
     out_p = Path(db.STORAGE_DIR) / rel
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(out_p), vis, [cv2.IMWRITE_JPEG_QUALITY, 86])
+    cv2.imwrite(str(out_p), vis, [cv2.IMWRITE_JPEG_QUALITY, 88])
     return rel, box_count
 
 
