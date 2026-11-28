@@ -926,8 +926,63 @@ def _sync_annotations_ecc(client, job, state, files):
         pass
 
     state["attempted"] = sorted(attempted)
-    state["ecc_stats"] = {"transferred_images": transferred, "skipped_missing_boxes": skipped_missing_total, "template_boxes": len(golden_px)}
-    _save(job, state, "preparing", f"ECC 刚体迁移完成（{transferred} 张已自动标定确认，跳过 {skipped_missing_total} 处空位），正在校验训练数据")
+    # Anti-shortcut: synthesize ~20% missing-part negative training boards (2-5 images) so YOLO learns actual component pixels!
+    synth_neg_count = 0
+    if not state.get("ecc_neg_injected") and transferred >= 4 and len(golden_px) >= 2:
+        n_neg = max(2, min(5, round(transferred * 0.20)))
+        for ni in range(n_neg):
+            src_p = samples[min(ni, len(samples) - 1)]
+            src_bgr = cv2.imread(str(src_p))
+            if src_bgr is None:
+                continue
+            sH, sW = src_bgr.shape[:2]
+            if src_p.name == tmpl_path.name:
+                src_kept = [{**b, "bbox": [int(round(v)) for v in b["bbox"]]} for b in golden_px]
+            else:
+                M_n, _ = ispec.align_rigid_board(tmpl_bgr, src_bgr)
+                src_kept, _ = ispec.project_boxes_with_presence_check(tmpl_bgr, src_bgr, golden_px, M_n)
+            aug_bgr, rem_boxes = ispec.synthesize_missing_part_sample(src_bgr, src_kept, seed=job["id"] * 100 + ni)
+            ok_e, png_e = cv2.imencode(".png", aug_bgr)
+            if not ok_e:
+                continue
+            try:
+                up = client.json(
+                    "POST", "/api/files/upload",
+                    data={"projectId": state["project_id"]},
+                    files={"files": (f"neg_miss_{ni+1}_{src_p.name}", io.BytesIO(png_e.tobytes()), "image/png")},
+                )
+                nfid = up["files"][0]["id"]
+                n_anns = [{
+                    "id": f"ecc_neg_{nfid}_{k}",
+                    "classId": label_to_id.get(b["label"], 0),
+                    "label": b["label"],
+                    "bbox": {
+                        "cx": round(((b["bbox"][0] + b["bbox"][2]) / 2.0) / float(sW), 6),
+                        "cy": round(((b["bbox"][1] + b["bbox"][3]) / 2.0) / float(sH), 6),
+                        "width": round((b["bbox"][2] - b["bbox"][0]) / float(sW), 6),
+                        "height": round((b["bbox"][3] - b["bbox"][1]) / float(sH), 6),
+                    },
+                    "segment": None, "confidence": 1.0, "confirmed": True,
+                } for k, b in enumerate(rem_boxes)]
+                client.json("PUT", f"/api/annotations/file/{nfid}", json={"fileId": nfid, "width": sW, "height": sH, "annotations": n_anns})
+                try:
+                    client.json("POST", f"/api/annotations/file/{nfid}/approve", json={"comment": "合成缺件反捷径负样本"})
+                except Exception:
+                    pass
+                state["attempted"].append(nfid)
+                synth_neg_count += 1
+            except Exception:
+                continue
+        state["ecc_neg_injected"] = True
+        state["attempted"] = sorted(set(state["attempted"]))
+
+    state["ecc_stats"] = {
+        "transferred_images": transferred,
+        "skipped_missing_boxes": skipped_missing_total,
+        "synthetic_missing_negatives": synth_neg_count,
+        "template_boxes": len(golden_px),
+    }
+    _save(job, state, "preparing", f"ECC 刚体迁移完成（{transferred} 张已标定 + {synth_neg_count} 张防捷径缺件负样本，跳过 {skipped_missing_total} 空位），正在校验训练数据")
     return True
 
 

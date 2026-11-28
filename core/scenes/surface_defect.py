@@ -195,7 +195,29 @@ class _SurfaceDefectSession(BaseInspectionSession):
                     ng_slot_boxes.append(d_item)
                     slot_results.append({"slot": slot_name, "expected": exp_cls, "actual": best_det["region"], "ok": False})
                 else:
-                    slot_results.append({"slot": slot_name, "expected": exp_cls, "actual": best_det["region"], "ok": True})
+                    # Anti-shortcut presence cross-check against template patch (catches missing parts even if YOLO overfit context!)
+                    is_empty_shortcut = False
+                    if self.ref_bgr is not None:
+                        try:
+                            from hub.services.inspection_spec import patch_presence_similarity
+                            p_ref = self.ref_bgr[max(0, int(ry1)):min(ref_h, int(ry2)), max(0, int(rx1)):min(ref_w, int(rx2))]
+                            p_cur = bgr[max(0, int(sy1)):min(H, int(sy2)), max(0, int(sx1)):min(W, int(sx2))]
+                            psim, cdiff = patch_presence_similarity(p_ref, p_cur)
+                            if (psim < 0.27 and cdiff >= 5.5) or psim < 0.16:
+                                is_empty_shortcut = True
+                        except Exception:
+                            pass
+                    if is_empty_shortcut:
+                        d_item = {
+                            "step": idx, "region": f"{board_tag}{slot_name}",
+                            "bbox": [int(sx1), int(sy1), int(sx2), int(sy2)],
+                            "reason": f"{board_tag}槽位 {slot_name} 疑似空位缺件 ({exp_cls})",
+                        }
+                        defects.append(d_item)
+                        ng_slot_boxes.append(d_item)
+                        slot_results.append({"slot": slot_name, "expected": exp_cls, "actual": "empty_pad", "ok": False})
+                    else:
+                        slot_results.append({"slot": slot_name, "expected": exp_cls, "actual": best_det["region"], "ok": True})
             overall = "NG" if defects else "PASS"
             box_color = (73, 190, 97)
             metrics["slot_results"] = slot_results

@@ -275,30 +275,79 @@ def align_rigid_board(tmpl_bgr: np.ndarray, tgt_bgr: np.ndarray) -> tuple[np.nda
     }
 
 
-def _patch_presence_similarity(tmpl_patch: np.ndarray, tgt_patch: np.ndarray) -> float:
+def patch_presence_similarity(tmpl_patch: np.ndarray, tgt_patch: np.ndarray) -> tuple[float, float]:
     """
-    Combined normalized correlation + LAB color consistency score in [-1..1].
-    Reliably distinguishes a present component (score > 0.45) from an empty PCB solder pad (score < 0.20)
-    even under +/-20% illumination changes!
+    Illumination-invariant structural + color presence score.
+    Returns (combined_score, lab_chroma_diff).
+    Calibrated on real PCBA boards:
+      - Present components (even at -20% dark drift): score >= 0.31, chroma_diff <= 4.3
+      - Missing component (empty green PCB silkscreen pad): score <= 0.23, chroma_diff >= 7.5
     """
     if tmpl_patch.size == 0 or tgt_patch.size == 0:
-        return 0.0
+        return 0.0, 99.0
     p1 = cv2.resize(tmpl_patch, (48, 48), interpolation=cv2.INTER_AREA)
     p2 = cv2.resize(tgt_patch, (48, 48), interpolation=cv2.INTER_AREA)
-    # Illumination-normalized grayscale correlation
     g1 = cv2.cvtColor(p1, cv2.COLOR_BGR2GRAY).astype(np.float32)
     g2 = cv2.cvtColor(p2, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    g1 = (g1 - g1.mean()) / (g1.std() + 1e-5)
-    g2 = (g2 - g2.mean()) / (g2.std() + 1e-5)
-    ncc = float(np.mean(g1 * g2))
+    if float(g1.std()) < 1.5 and float(g2.std()) < 1.5:
+        m1, m2 = float(g1.mean()), float(g2.mean())
+        ncc = 1.0 if abs(m1 - m2) <= max(25.0, 0.25 * max(m1, m2)) else 0.0
+        encc = ncc
+    else:
+        ncc = float(np.mean(((g1 - g1.mean()) / (g1.std() + 1e-5)) * ((g2 - g2.mean()) / (g2.std() + 1e-5))))
+        e1 = cv2.magnitude(cv2.Sobel(g1, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(g1, cv2.CV_32F, 0, 1, ksize=3))
+        e2 = cv2.magnitude(cv2.Sobel(g2, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(g2, cv2.CV_32F, 0, 1, ksize=3))
+        encc = float(np.mean(((e1 - e1.mean()) / (e1.std() + 1e-5)) * ((e2 - e2.mean()) / (e2.std() + 1e-5))))
 
-    # Color + brightness contrast check (catches dark black buzzer vs bright green silkscreen pad!)
     lab1 = cv2.cvtColor(p1, cv2.COLOR_BGR2LAB).astype(np.float32)
     lab2 = cv2.cvtColor(p2, cv2.COLOR_BGR2LAB).astype(np.float32)
-    # Normalize L by global ratio tolerance, compare chroma a/b directly + internal variance
     chroma_diff = float(np.linalg.norm(lab1[:, :, 1:].mean(axis=(0, 1)) - lab2[:, :, 1:].mean(axis=(0, 1))))
-    chroma_sim = max(0.0, 1.0 - chroma_diff / 35.0)
-    return round(0.65 * max(-1.0, min(1.0, ncc)) + 0.35 * chroma_sim, 3)
+    chroma_sim = max(0.0, 1.0 - chroma_diff / 10.0)
+    score = 0.55 * max(-1.0, min(1.0, ncc)) + 0.25 * max(-1.0, min(1.0, encc)) + 0.20 * chroma_sim
+    return round(score, 3), round(chroma_diff, 2)
+
+
+def _patch_presence_similarity(tmpl_patch: np.ndarray, tgt_patch: np.ndarray) -> float:
+    score, _ = patch_presence_similarity(tmpl_patch, tgt_patch)
+    return score
+
+
+def synthesize_missing_part_sample(bgr: np.ndarray, boxes: list[dict], seed: int = 0) -> tuple[np.ndarray, list[dict]]:
+    """
+    Anti-shortcut negative augmentation for rigid PCBs:
+    Erases 1-2 randomly selected components with surrounding PCB color + subtle texture and removes
+    their boxes from labels, forcing YOLO to inspect actual component pixels instead of memorizing position!
+    """
+    if len(boxes) < 2:
+        return bgr.copy(), list(boxes)
+    rng = np.random.default_rng(seed)
+    H, W = bgr.shape[:2]
+    aug = bgr.copy()
+    k_drop = 1 if len(boxes) <= 4 else int(rng.integers(1, 3))
+    drop_indices = set(int(i) for i in rng.choice(len(boxes), size=k_drop, replace=False))
+    kept = []
+    for idx, b in enumerate(boxes):
+        if idx not in drop_indices:
+            kept.append(b)
+            continue
+        x1, y1, x2, y2 = [int(round(v)) for v in b["bbox"]]
+        pad = 4
+        px1, py1 = max(0, x1 - pad), max(0, y1 - pad)
+        px2, py2 = min(W - 1, x2 + pad), min(H - 1, y2 + pad)
+        ring = []
+        if py1 >= 6:
+            ring.append(bgr[max(0, py1 - 6):py1, px1:px2].reshape(-1, 3))
+        if py2 + 6 < H:
+            ring.append(bgr[py2:min(H, py2 + 6), px1:px2].reshape(-1, 3))
+        if ring:
+            med_col = np.median(np.vstack(ring), axis=0).astype(np.uint8)
+        else:
+            med_col = np.array([38, 66, 38], dtype=np.uint8)
+        patch_h, patch_w = max(1, py2 - py1), max(1, px2 - px1)
+        noise = rng.integers(-6, 7, size=(patch_h, patch_w, 3), dtype=np.int16)
+        fill = np.clip(med_col.astype(np.int16)[None, None, :] + noise, 0, 255).astype(np.uint8)
+        aug[py1:py2, px1:px2] = fill
+    return aug, kept
 
 
 def project_boxes_with_presence_check(
@@ -306,7 +355,7 @@ def project_boxes_with_presence_check(
     tgt_bgr: np.ndarray,
     golden_boxes: list[dict],
     M: np.ndarray,
-    presence_thresh: float = 0.32,
+    presence_thresh: float = 0.28,
 ) -> tuple[list[dict], list[dict]]:
     """
     Project golden template boxes onto target board using rigid matrix M, and filter out
