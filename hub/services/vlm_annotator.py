@@ -140,17 +140,33 @@ async def _claude_vlm_boxes(image_path: str, scene_type: str, intent: str) -> li
     return json.loads(m.group(0))
 
 
-def pre_annotate_image(media_path: str, scene_type: str = "terminal_wiring", intent: str = "", use_vlm: bool = True, timeout_s: float = 120.0) -> dict:
+def pre_annotate_image(
+    media_path: str,
+    scene_type: str = "terminal_wiring",
+    intent: str = "",
+    use_vlm: bool = True,
+    timeout_s: float = 120.0,
+    target_labels: list[str] | None = None,
+    board_crop_mode: str = "none",
+) -> dict:
     """
-    Hybrid VLM + OpenCV pre-annotation with strict clamping and guaranteed non-failing fallback.
+    Hybrid VLM + OpenCV pre-annotation with strict clamping, optional zoomed single-board VLM framing,
+    and guaranteed non-failing fallback.
     """
+    from hub.services import inspection_spec
+
     bgr = _load_single_frame(media_path, max_w=720)
     H, W = bgr.shape[:2]
-    # Save normalized preview image so Canvas coordinates match 1:1 with engine resolution
     norm_fn = f"ANN_{int(os.path.getmtime(media_path) if os.path.isfile(media_path) else 0)}_{abs(hash(media_path)) % 100000}.jpg"
     norm_rel = f"previews/{norm_fn}"
     norm_full = os.path.join(db.STORAGE_DIR, norm_rel)
     cv2.imwrite(norm_full, bgr, [cv2.IMWRITE_JPEG_QUALITY, 90])
+
+    # Build enriched VLM prompt when structured InspectionSpec labels are provided
+    vlm_intent = (intent or "").strip()
+    if target_labels:
+        lbl_str = "、".join(target_labels)
+        vlm_intent = f"只框出以下已安装的目标类别：{lbl_str}。严格忽略空焊盘、未贴装丝印位和贴片芯片。每个框的 label 必须使用上述精确中文类别名。" + (f" 补充要求：{vlm_intent}" if vlm_intent else "")
 
     source = "opencv_fallback"
     boxes = []
@@ -158,8 +174,41 @@ def pre_annotate_image(media_path: str, scene_type: str = "terminal_wiring", int
 
     if use_vlm:
         try:
-            raw_boxes = asyncio.run(asyncio.wait_for(_claude_vlm_boxes(norm_full, scene_type, intent), timeout=timeout_s))
-            boxes = _clamp_boxes(raw_boxes, W, H, bgr, scene_type)
+            # If 3-board layout, zoom into Board #1 for 3x sharper VLM precision, then map boxes back to Canvas coords!
+            vlm_img_path = norm_full
+            crop_offset = None
+            if board_crop_mode == "auto_split_3":
+                full_bgr = _load_single_frame(media_path, max_w=2448)
+                boards = inspection_spec.detect_and_crop_boards(full_bgr, crop_mode="auto_split_3")
+                if len(boards) == 3:
+                    b0 = boards[0]
+                    bx1, by1, bx2, by2 = b0["bbox"]
+                    fH, fW = full_bgr.shape[:2]
+                    crop_fn = f"ANN_B1_{int(os.path.getmtime(media_path) if os.path.isfile(media_path) else 0)}_{abs(hash(media_path)) % 100000}.jpg"
+                    vlm_img_path = os.path.join(db.STORAGE_DIR, "previews", crop_fn)
+                    cv2.imwrite(vlm_img_path, b0["bgr"], [cv2.IMWRITE_JPEG_QUALITY, 92])
+                    crop_offset = (bx1, by1, bx2 - bx1, by2 - by1, fW, fH)
+
+            raw_boxes = asyncio.run(asyncio.wait_for(_claude_vlm_boxes(vlm_img_path, scene_type, vlm_intent), timeout=timeout_s))
+            if crop_offset is not None and raw_boxes:
+                bx1, by1, bw, bh, fW, fH = crop_offset
+                b1_bgr = cv2.imread(vlm_img_path)
+                b1_clamped = _clamp_boxes(raw_boxes, b1_bgr.shape[1], b1_bgr.shape[0], b1_bgr, scene_type)
+                mapped = []
+                for b in b1_clamped:
+                    x1, y1, x2, y2 = b["bbox"]
+                    mapped.append({
+                        **b,
+                        "bbox": [
+                            int(round((bx1 + x1) * W / float(fW))),
+                            int(round((by1 + y1) * H / float(fH))),
+                            int(round((bx1 + x2) * W / float(fW))),
+                            int(round((by1 + y2) * H / float(fH))),
+                        ],
+                    })
+                boxes = _clamp_boxes(mapped, W, H, bgr, scene_type)
+            else:
+                boxes = _clamp_boxes(raw_boxes, W, H, bgr, scene_type)
             if boxes:
                 source = "claude_vlm"
             else:

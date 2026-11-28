@@ -98,12 +98,13 @@ function _mfCardInnerHtml(job, compact = false) {
         ? 'tag-warn'
         : 'tag-blue';
 
+  const isEcc = job.annotation_engine === 'ecc_transfer';
   const pilotPreviewHtml = job.pilot_preview_url ? `
     <div style="border-radius:7px;overflow:hidden;border:1px solid var(--border);background:#000;position:relative;">
-      <img src="${escHtml(job.pilot_preview_url)}" style="width:100%;max-height:210px;object-fit:contain;display:block;cursor:zoom-in;" onclick="openImgModal('SAM3 试标效果预览 (任务 #${id})', this.src)" />
+      <img src="${escHtml(job.pilot_preview_url)}" style="width:100%;max-height:210px;object-fit:contain;display:block;cursor:zoom-in;" onclick="openImgModal('${isEcc ? 'ECC 刚体对齐迁移核验预览' : 'SAM3 试标效果预览'} (任务 #${id})', this.src)" />
       <div style="padding:4px 8px;background:rgba(9,13,22,.88);border-top:1px solid var(--border);font-size:11px;color:var(--text-2);display:flex;justify-content:space-between;align-items:center;">
-        <span>第 1 张试标叠加预览（点击放大）</span>
-        <span>已试标 ${Number(job.pilot_retry_count || 0)}/${Number(job.pilot_max_retries || 2)} 轮改写</span>
+        <span>${isEcc ? '模板框 vs ECC 迁移预览（点击放大）' : '第 1 张试标叠加预览（点击放大）'}</span>
+        <span>${isEcc && job.ecc_stats?.transferred_images ? `已自动迁移 ${job.ecc_stats.transferred_images} 张 · 跳过 ${job.ecc_stats.skipped_missing_boxes || 0} 空位` : `已试标 ${Number(job.pilot_retry_count || 0)}/${Number(job.pilot_max_retries || 2)} 轮改写`}</span>
       </div>
     </div>` : '';
 
@@ -302,7 +303,13 @@ function _extractDefaultChineseLabels(proposal) {
 
 function openMaskFlowTraining(proposal = null) {
   const reference = proposal?.media_path && proposal.id;
-  const defaultLabels = _extractDefaultChineseLabels(proposal);
+  const spec = proposal?.inspection_spec || {};
+  const hasBoxes = Array.isArray(proposal?.annotations) && proposal.annotations.length > 0;
+  const defEngine = (hasBoxes && (spec.annotation_engine || 'ecc_transfer') === 'ecc_transfer') ? 'ecc_transfer' : 'sam3_pilot';
+  const defCrop = spec.board_crop_mode || 'none';
+  const defaultLabels = (Array.isArray(spec.target_labels) && spec.target_labels.length)
+    ? spec.target_labels.join('、')
+    : _extractDefaultChineseLabels(proposal);
   openModal(proposal ? `升级深度学习闭环 · ${proposal.model_code}` : '从样图训练深度学习模型', `
     <div id="mf-training-pane">
       <form id="mf-training-form">
@@ -311,23 +318,35 @@ function openMaskFlowTraining(proposal = null) {
             <input id="mf-training-code" name="model_code" required maxlength="100" value="${escHtml(proposal?.model_code || '')}"></div>
           <div class="field"><label for="mf-training-mode">检测形态</label>
             <select id="mf-training-mode" name="mode">
-              <option value="detection">目标框检测（计数 / 缺件推荐）</option>
+              <option value="detection">目标框检测（接插件 / 计数 / 防错插）</option>
               <option value="segmentation">轮廓分割（异形瑕疵 / 面积）</option>
             </select></div>
         </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+          <div class="field"><label for="mf-training-engine">标注迁移引擎</label>
+            <select id="mf-training-engine" name="annotation_engine">
+              <option value="ecc_transfer" ${defEngine === 'ecc_transfer' ? 'selected' : ''} ${hasBoxes ? '' : 'disabled'}>复用画布框 + ECC 刚体迁移${hasBoxes ? ` (${proposal.annotations.length} 框)` : ' (需先在画布标框)'}</option>
+              <option value="sam3_pilot" ${defEngine === 'sam3_pilot' ? 'selected' : ''}>SAM3 1 张试标校准 (通用散件/瑕疵)</option>
+            </select></div>
+          <div class="field"><label for="mf-training-crop">板件裁切模式</label>
+            <select id="mf-training-crop" name="board_crop_mode">
+              <option value="none" ${defCrop === 'none' ? 'selected' : ''}>整图模式（单板拍摄）</option>
+              <option value="auto_split_3" ${defCrop === 'auto_split_3' ? 'selected' : ''}>三联板自动切单板（小目标放大 3 倍）</option>
+            </select></div>
+        </div>
         <div class="field">
-          <label for="mf-training-labels">要检测的中文目标（多个目标用顿号、逗号或换行分隔，系统自动翻译为 SAM3 提示词）</label>
-          <textarea id="mf-training-labels" name="labels" rows="2" required placeholder="例如：白色接插件、黄色接插件、黑色蜂鸣器">${escHtml(defaultLabels)}</textarea>
+          <label for="mf-training-labels">要检测的中文目标（ECC 模式可留空自动沿用画布框类别；SAM3 模式自动转英文词）</label>
+          <textarea id="mf-training-labels" name="labels" rows="2" ${defEngine === 'sam3_pilot' ? 'required' : ''} placeholder="例如：白色接插件、黄色接插件、黑色蜂鸣器">${escHtml(defaultLabels)}</textarea>
         </div>
         ${reference ? `<label style="display:flex;align-items:center;gap:6px;margin-bottom:8px;font-size:12px;color:var(--text-2);cursor:pointer;">
-          <input style="width:auto;" type="checkbox" name="proposal_id" value="${Number(reference)}" checked> 绑定当前提案 #${Number(reference)}（复用参考素材，训练完自动拉回成包待审）</label>` : ''}
-        <label style="display:flex;align-items:center;gap:6px;margin-bottom:10px;font-size:12px;color:var(--text-2);cursor:pointer;">
+          <input style="width:auto;" type="checkbox" name="proposal_id" value="${Number(reference)}" checked> 绑定当前提案 #${Number(reference)}（复用参考素材与检验规程，训完自动拉回成包验收）</label>` : ''}
+        <label id="mf-pilot-opt-row" style="display:${defEngine === 'sam3_pilot' ? 'flex' : 'none'};align-items:center;gap:6px;margin-bottom:10px;font-size:12px;color:var(--text-2);cursor:pointer;">
           <input style="width:auto;" type="checkbox" name="pilot_first" value="true" checked> 先用 1 张样图试标校准（推荐，确认 SAM3 框准后再批量标注）
         </label>
-        <div class="field"><label for="mf-training-files">补充样图或视频（可选，视频自动抽取参考帧；也可稍后在进度卡中补传）</label>
+        <div class="field"><label for="mf-training-files">补充样图或视频（可选；ECC 模式绑定视频将自动抽取多帧并切单板）</label>
           <input id="mf-training-files" name="files" type="file" accept="${MASKFLOW_ACCEPT}" multiple></div>
         <details style="margin-bottom:10px;">
-          <summary style="cursor:pointer;color:var(--text-2);font-size:12px;">高级训练参数（轮数 / 输入尺寸 / 也可填 中文 = English 覆写提示）</summary>
+          <summary style="cursor:pointer;color:var(--text-2);font-size:12px;">高级训练参数（默认小样本自动升至 80 轮以保证收敛）</summary>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:6px;">
             <div class="field"><label for="mf-training-epochs">训练轮数</label>
               <input id="mf-training-epochs" name="epochs" type="number" min="1" max="1000" value="50" required></div>
@@ -343,6 +362,16 @@ function openMaskFlowTraining(proposal = null) {
 
   const pane = document.getElementById('mf-training-pane');
   const form = pane.querySelector('#mf-training-form');
+  const engSel = pane.querySelector('#mf-training-engine');
+  const lblTa = pane.querySelector('#mf-training-labels');
+  const pilotRow = pane.querySelector('#mf-pilot-opt-row');
+  if (engSel) {
+    engSel.addEventListener('change', () => {
+      const isSam = engSel.value === 'sam3_pilot';
+      if (pilotRow) pilotRow.style.display = isSam ? 'flex' : 'none';
+      if (lblTa) lblTa.required = isSam;
+    });
+  }
   const start = pane.querySelector('#mf-training-start');
   const config = pane.querySelector('#mf-config');
   const jobs = pane.querySelector('#mf-training-jobs');

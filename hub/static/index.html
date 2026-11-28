@@ -1366,6 +1366,7 @@
               <div id="prop-guard-banner"></div>
               <div style="font-size:12px;color:var(--text-2);line-height:1.55;" id="prop-diagnosis"></div>
 
+              <div id="prop-spec-section" style="display:none;padding:10px;border-radius:8px;background:var(--bg);border:1px solid var(--border);flex-direction:column;gap:7px;"></div>
               <div id="prop-dl-card-section" style="display:none;"></div>
 
               <!-- ADAPTIVE VISUAL STAGE: Canvas ROI (terminal/surface) OR Key Steps (led) OR Training Data -->
@@ -3322,6 +3323,44 @@ async function openProposalArtifact(propOrId) {
     }
     document.getElementById('prop-diagnosis').textContent = p.diagnosis || p.title || '';
 
+    // Task-First InspectionSpec & Annotation Task Contract card (for non-LED scenes before approval)
+    const specSec = document.getElementById('prop-spec-section');
+    const ispec = p.inspection_spec || {};
+    if (specSec && sc !== 'led_marquee' && p.status !== 'approved' && p.status !== 'planning' && Object.keys(ispec).length) {
+      specSec.style.display = 'flex';
+      specSec.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+          <span style="font-size:11.5px;font-weight:600;color:var(--text);">检验规程与标注任务单</span>
+          <button class="btn btn-xs" id="prop-save-spec-btn" onclick="saveActiveInspectionSpec()">保存规程</button>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+          <label class="tweak-field"><span>OK/NG 判定规则</span>
+            <select id="spec-jmode" style="padding:4px 6px;font-size:11.5px;">
+              <option value="slot_check" ${ispec.judgement_mode==='slot_check'?'selected':''}>槽位防漏装 + 防错插</option>
+              <option value="counting" ${ispec.judgement_mode==='counting'?'selected':''}>部件计数防漏装</option>
+              <option value="state_check" ${ispec.judgement_mode==='state_check'?'selected':''}>状态分类防反插/浮高</option>
+              <option value="defect" ${ispec.judgement_mode==='defect'?'selected':''}>瑕疵零容忍检出</option>
+            </select></label>
+          <label class="tweak-field"><span>标注迁移引擎</span>
+            <select id="spec-engine" style="padding:4px 6px;font-size:11.5px;">
+              <option value="ecc_transfer" ${ispec.annotation_engine==='ecc_transfer'?'selected':''}>画布 1 张精标 + ECC 迁移</option>
+              <option value="sam3_pilot" ${ispec.annotation_engine==='sam3_pilot'?'selected':''}>SAM3 试标校准 (通用)</option>
+            </select></label>
+        </div>
+        <div style="display:grid;grid-template-columns:2fr 1fr;gap:6px;">
+          <label class="tweak-field"><span>标注目标类别（顿号分隔）</span>
+            <input id="spec-labels" value="${escHtml((ispec.target_labels || []).join('、'))}" placeholder="白色接插件、黄色接插件、黑色蜂鸣器" style="padding:4px 7px;font-size:11.5px;" /></label>
+          <label class="tweak-field"><span>板件裁切</span>
+            <select id="spec-crop" style="padding:4px 6px;font-size:11.5px;">
+              <option value="none" ${ispec.board_crop_mode!=='auto_split_3'?'selected':''}>整图</option>
+              <option value="auto_split_3" ${ispec.board_crop_mode==='auto_split_3'?'selected':''}>三联切单板</option>
+            </select></label>
+        </div>
+        <div style="font-size:11px;color:var(--muted);line-height:1.45;">${escHtml(ispec.sample_requirement || '')}</div>`;
+    } else if (specSec) {
+      specSec.style.display = 'none';
+    }
+
     // Unified 4-Stage Deep Learning Closed-Loop Card inside Proposal Artifact
     const dlHost = document.getElementById('prop-dl-card-section');
     if (dlHost && typeof window.renderInlineMaskFlowCard === 'function') {
@@ -3426,12 +3465,14 @@ async function openProposalArtifact(propOrId) {
           onnxRulesWrap.innerHTML = `
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:${lblList.length ? '8px' : '0'};">
               <span style="font-size:11.5px;color:var(--text-2);font-weight:600;">ONNX 判定规则（无需手写 JSON）</span>
-              <select id="prop-onnx-jmode" style="width:auto;padding:3px 8px;font-size:11.5px;" onchange="document.getElementById('prop-onnx-counts-grid').style.display=this.value==='counting'?'grid':'none'">
+              <select id="prop-onnx-jmode" style="width:auto;padding:3px 8px;font-size:11.5px;" onchange="document.getElementById('prop-onnx-counts-grid').style.display=(this.value==='counting'||this.value==='state_check')?'grid':'none'">
+                <option value="slot_check" ${curMode === 'slot_check' ? 'selected' : ''}>槽位防错插 + 防漏装</option>
                 <option value="counting" ${curMode === 'counting' ? 'selected' : ''}>部件计数模式（漏件 / 多件判 NG）</option>
+                <option value="state_check" ${curMode === 'state_check' ? 'selected' : ''}>状态分类模式（反插 / 浮高判 NG）</option>
                 <option value="defect" ${curMode === 'defect' ? 'selected' : ''}>瑕疵检出模式（检出任意目标判 NG）</option>
               </select>
             </div>
-            <div id="prop-onnx-counts-grid" style="display:${curMode === 'counting' ? 'grid' : 'none'};grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:6px;">
+            <div id="prop-onnx-counts-grid" style="display:${(curMode === 'counting' || curMode === 'state_check') ? 'grid' : 'none'};grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:6px;">
               ${lblList.length ? lblList.map(lbl => `
                 <label class="tweak-field">
                   <span>${escHtml(lbl)} 应检数量</span>
@@ -3466,6 +3507,31 @@ async function openProposalArtifact(propOrId) {
   }
 }
 
+async function saveActiveInspectionSpec() {
+  if (!AG.activeProposal) return;
+  const btn = document.getElementById('prop-save-spec-btn');
+  if (btn) { btn.disabled = true; btn.textContent = '保存中...'; }
+  try {
+    const rawLbls = (document.getElementById('spec-labels')?.value || '').trim();
+    const target_labels = rawLbls ? rawLbls.split(/[,，、;\n]+/).map(s => s.trim()).filter(Boolean) : [];
+    const updated = await api(`/api/proposals/${AG.activeProposal.id}/inspection_spec`, {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        judgement_mode: document.getElementById('spec-jmode')?.value || '',
+        annotation_engine: document.getElementById('spec-engine')?.value || '',
+        board_crop_mode: document.getElementById('spec-crop')?.value || '',
+        target_labels: target_labels.length ? target_labels : null,
+      }),
+    });
+    showToast('检验规程与标注任务单已更新');
+    await openProposalArtifact(updated);
+  } catch (e) {
+    showToast(e.message, 4500);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '保存规程'; }
+  }
+}
+
 async function retestActiveProposal() {
   if (!AG.activeProposal) return;
   const btn = document.getElementById('prop-retest-btn');
@@ -3482,14 +3548,14 @@ async function retestActiveProposal() {
     const jmodeEl = document.getElementById('prop-onnx-jmode');
     if (jmodeEl) {
       overrides.judgement_mode = jmodeEl.value;
-      if (jmodeEl.value === 'counting') {
+      if (jmodeEl.value === 'counting' || jmodeEl.value === 'state_check') {
         const ec = {};
         document.querySelectorAll('#prop-onnx-counts-grid [data-ec-label]').forEach(el => {
           const v = parseInt(el.value);
           if (!Number.isNaN(v) && v >= 0) ec[el.dataset.ecLabel] = v;
         });
         if (Object.keys(ec).length) overrides.expected_counts = ec;
-      } else {
+      } else if (jmodeEl.value === 'defect') {
         overrides.expected_counts = null;
       }
     }

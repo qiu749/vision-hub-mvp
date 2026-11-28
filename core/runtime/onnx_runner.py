@@ -116,9 +116,22 @@ class OnnxModelRunner:
         self.channels = int(self.spec.get("channels") or (1 if (len(inp.shape) == 4 and (inp.shape[1] == 1 or inp.shape[3] == 1)) else 3))
         self.class_names = list(self.spec.get("class_names") or ["defect"])
         self.ng_class_indices = set(self.spec.get("ng_class_indices") or [1])
+        self.use_letterbox = bool(self.spec.get("letterbox", self.protocol in ("yolo_det", "yolo_seg")))
 
-    def _preprocess(self, bgr: np.ndarray) -> np.ndarray:
-        img = cv2.resize(bgr, (self.input_w, self.input_h), interpolation=cv2.INTER_AREA)
+    def _preprocess_with_meta(self, bgr: np.ndarray) -> tuple[np.ndarray, dict]:
+        H, W = bgr.shape[:2]
+        if self.use_letterbox:
+            r = min(self.input_h / float(max(1, H)), self.input_w / float(max(1, W)))
+            nw, nh = max(1, int(round(W * r))), max(1, int(round(H * r)))
+            rsz = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_AREA if r < 1.0 else cv2.INTER_LINEAR)
+            pad_x = (self.input_w - nw) // 2
+            pad_y = (self.input_h - nh) // 2
+            img = np.full((self.input_h, self.input_w, 3), 114, dtype=np.uint8)
+            img[pad_y : pad_y + nh, pad_x : pad_x + nw] = rsz
+            meta = {"letterbox": True, "scale": r, "pad_x": pad_x, "pad_y": pad_y, "new_w": nw, "new_h": nh}
+        else:
+            img = cv2.resize(bgr, (self.input_w, self.input_h), interpolation=cv2.INTER_AREA)
+            meta = {"letterbox": False, "scale": 1.0, "pad_x": 0, "pad_y": 0, "new_w": self.input_w, "new_h": self.input_h}
         if self.channels == 1:
             img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)[:, :, None]
         else:
@@ -130,12 +143,16 @@ class OnnxModelRunner:
             x = (x - mean) / std
         if self.layout == "NCHW":
             x = np.transpose(x, (2, 0, 1))
-        return np.expand_dims(x, axis=0).astype(np.float32)
+        return np.expand_dims(x, axis=0).astype(np.float32), meta
+
+    def _preprocess(self, bgr: np.ndarray) -> np.ndarray:
+        x, _ = self._preprocess_with_meta(bgr)
+        return x
 
     def infer(self, bgr: np.ndarray, params: dict | None = None) -> dict:
         p = params or {}
         t0 = time.time()
-        x = self._preprocess(bgr)
+        x, lb = self._preprocess_with_meta(bgr)
         outs = self.sess.run(None, {self.input_name: x})
         infer_ms = round((time.time() - t0) * 1000.0, 2)
         for arr in outs:
@@ -215,6 +232,10 @@ class OnnxModelRunner:
 
             cols = raw.shape[1]
             num_cls = max(1, cols - 4 - nm)
+            use_lb = bool(lb.get("letterbox"))
+            lb_scale = float(lb.get("scale") or 1.0)
+            lb_px = float(lb.get("pad_x") or 0.0)
+            lb_py = float(lb.get("pad_y") or 0.0)
             sx = W / float(self.input_w)
             sy = H / float(self.input_h)
             boxes, scores, cids, mask_coeffs = [], [], [], []
@@ -230,10 +251,16 @@ class OnnxModelRunner:
                 sc = float(cls_scores[cid])
                 if sc < score_thresh:
                     continue
-                x1 = max(0, int((cx - bw / 2.0) * sx))
-                y1 = max(0, int((cy - bh / 2.0) * sy))
-                x2 = min(W, int((cx + bw / 2.0) * sx))
-                y2 = min(H, int((cy + bh / 2.0) * sy))
+                if use_lb:
+                    x1 = max(0, int(round((cx - bw / 2.0 - lb_px) / lb_scale)))
+                    y1 = max(0, int(round((cy - bh / 2.0 - lb_py) / lb_scale)))
+                    x2 = min(W, int(round((cx + bw / 2.0 - lb_px) / lb_scale)))
+                    y2 = min(H, int(round((cy + bh / 2.0 - lb_py) / lb_scale)))
+                else:
+                    x1 = max(0, int((cx - bw / 2.0) * sx))
+                    y1 = max(0, int((cy - bh / 2.0) * sy))
+                    x2 = min(W, int((cx + bw / 2.0) * sx))
+                    y2 = min(H, int((cy + bh / 2.0) * sy))
                 boxes.append([x1, y1, max(1, x2 - x1), max(1, y2 - y1)])
                 scores.append(sc)
                 cids.append(cid)
@@ -252,7 +279,15 @@ class OnnxModelRunner:
                     mh, mw = protos.shape[1], protos.shape[2]
                     m_raw = np.tensordot(coeff, protos.astype(np.float32), axes=(0, 0))
                     m_prob = 1.0 / (1.0 + np.exp(-np.clip(m_raw, -20.0, 20.0)))
-                    m_full = cv2.resize(m_prob, (W, H), interpolation=cv2.INTER_LINEAR)
+                    if use_lb:
+                        my1 = max(0, int(round(lb_py * mh / self.input_h)))
+                        my2 = min(mh, int(round((lb_py + lb["new_h"]) * mh / self.input_h)))
+                        mx1 = max(0, int(round(lb_px * mw / self.input_w)))
+                        mx2 = min(mw, int(round((lb_px + lb["new_w"]) * mw / self.input_w)))
+                        m_crop = m_prob[my1:max(my1 + 1, my2), mx1:max(mx1 + 1, mx2)]
+                        m_full = cv2.resize(m_crop, (W, H), interpolation=cv2.INTER_LINEAR)
+                    else:
+                        m_full = cv2.resize(m_prob, (W, H), interpolation=cv2.INTER_LINEAR)
                     m_bin = np.zeros((H, W), dtype=np.uint8)
                     m_bin[by : by + bh, bx : bx + bw] = (m_full[by : by + bh, bx : bx + bw] >= 0.5).astype(np.uint8) * 255
                     seg_masks.append(m_bin)

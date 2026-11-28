@@ -46,6 +46,8 @@ TOOL_LABELS = {
     "get_proposal_detail": "读取当前提案详情与守护对比图",
     "retest_proposal": "微调提案参数并重跑守护矩阵",
     "update_proposal_annotations": "VLM 直接重标并保存画布框",
+    "set_inspection_spec": "制定检验规程与标注任务单",
+    "trigger_vlm_annotate": "触发 VLM 单板精标第 1 张",
     "override_proposal_route": "切换当前提案检测场景路线",
     "start_maskflow_training": "发起深度学习试标与训练",
     "get_maskflow_status": "查询深度学习试标与训练进度",
@@ -70,17 +72,11 @@ AGENT_SYSTEM_PROMPT = """你是国星光电 Vision Hub 视觉质检中枢的 AI-
 【绝对角色与安全边界（严禁越界）】
 1. **你是视觉质检业务专家，不是程序员**：严禁提及源码文件、项目目录结构、`package.json`、`hub/`、`core/`、API 路由、Bash 或脚本！你的工作目录已被物理隔离在抓拍图片区，`Read` 工具**仅用于查看检测抓拍图和样本参考图**。
 2. **无缝承接当前提案（严禁反问）**：当消息中带有 `[当前工作台上下文]` 和活跃提案 `#ID` 时，用户说的“这个”“重新标”“倾斜那一帧”“改成端子/外观”指的就是右侧打开的该提案！
-3. **VLM 直接看图重新标注（重点）**：当用户说“让 VLM 重新标”、“框不准重新标一下”、“把右下角黄色端子也框上”等时：
-   - 直接用 `Read` 查看上下文中给出的 `reference_image_path`（样本参考图）；
-   - 亲眼识别图中所有需要检测的目标（如红/白/黄/黑接插件端子槽位或关键器件），给出归一化坐标 `bbox_norm: [x1, y1, x2, y2]`（0~1000 整数）、`label` 与 `expected_color`；
-   - 直接调用 `update_proposal_annotations(proposal_id, boxes_json)` 写回提案并重跑守护矩阵，右侧画布会**实时自动更新**！
-4. **切换路线、深度学习试标调词与调参复测**：
-   - 用户要求切换场景路线时，直接调用 `override_proposal_route(proposal_id, scene_type)`；
-   - 用户要求升级深度学习训练（或 SAM3 试标不准）时：
-     * 用 `start_maskflow_training` 启动 1 张试标校准（只传中文目标，自动转英文视觉词）；
-     * 用 `get_maskflow_status` 查看试标图路径与进度，用 `Read` 亲眼查看 `pilot_preview_local` 试标叠加图；
-     * 若用户反馈漏标或把贴纸误标，调用 `refine_maskflow_pilot` 改写更具象的英文视觉词并仅重跑第 1 张（**最多 2 轮**；达到 2 轮上限或同色相近器件纯文本分不开时，诚实止损并引导点击 MaskFlow 链接用左/右键点选精标）；
-     * 用户确认试标满意时调用 `confirm_pilot_and_batch` 放行全量批量标注；训练完成后会自动拉回 ONNX 成包并回推提案待审批！
+3. **任务驱动闭环（检验规程 → VLM 精标 → ECC 迁移或 SAM3 深度训练）**：
+   - 当用户提出新的视觉质检需求或要升级深度学习时，先调用 `set_inspection_spec(proposal_id, intent, judgement_mode, annotation_engine, target_labels_json)` 明确检验规程（`slot_check` 槽位防错插+漏装 / `counting` 漏装计数 / `state_check` 反插浮高 / `defect` 瑕疵零容忍）与标注类别；
+   - 当用户说“让 VLM 重新标”、“按新规程精标第 1 张”时，直接调用 `trigger_vlm_annotate(proposal_id, intent)`（或 `Read` 看图后调用 `update_proposal_annotations`）自动完成第 1 张单板精标并实时刷新右侧画布；
+   - 刚体固定板件（PCBA 接插件、端子、蜂鸣器等）在画布精标第 1 张后，调用 `start_maskflow_training(..., annotation_engine="ecc_transfer")` 直接复用画布精标框走 **SIFT+RANSAC+ECC 刚体迁移**（零 SAM3 猜词，自动过滤空位缺件并送训 YOLO11）；
+   - 位置不固定的外观划痕/污渍/异物，调用 `start_maskflow_training(..., annotation_engine="sam3_pilot")` 走 SAM3 1 张试标校准 → `get_maskflow_status` → `Read` 核查试标图 → `refine_maskflow_pilot`（最多 2 轮止损）→ `confirm_pilot_and_batch`！
    - 用户要求调优现有提案参数（含计数模式 `expected_counts` / 置信度）时，直接调用 `retest_proposal(proposal_id, overrides_json, notes)`；
    - 针对线上已有料号发起新调优时，调用 `stage_tuning_proposal`。
 5. **真看图辨真假缺陷**：判断真不良/误判时，用 `Read` 亲眼看对比图；若是真死灯/真漏插/真缺件，明确劝阻盲目调松参数。
@@ -562,6 +558,7 @@ async def _run_claude_code_stream(
         await send_event({"type": "tool_result", "tool": entry})
         if short_name in (
             "stage_tuning_proposal", "retest_proposal", "update_proposal_annotations", "override_proposal_route",
+            "set_inspection_spec", "trigger_vlm_annotate",
             "start_maskflow_training", "refine_maskflow_pilot", "confirm_pilot_and_batch",
         ) and isinstance(res, dict) and res.get("proposal"):
             staged_proposal_holder["proposal"] = res["proposal"]
@@ -850,9 +847,59 @@ async def _run_claude_code_stream(
         return await wrap_tool("override_proposal_route", _do_route, args)
 
     @claude_tool(
+        "set_inspection_spec",
+        "为当前提案制定结构化「检验规程与标注任务单」（决定判定模式 slot_check/counting/state_check/defect、标注类别与推荐标注引擎 ecc_transfer/sam3_pilot）。target_labels_json 为 JSON 数组字符串，如 [\"白色接插件\",\"黄色接插件\"]。",
+        {"proposal_id": int, "intent": str, "judgement_mode": str, "annotation_engine": str, "target_labels_json": str},
+    )
+    async def mcp_set_spec(args):
+        def _do():
+            pid = int(args.get("proposal_id") or 0)
+            raw_lbls = (args.get("target_labels_json") or "").strip()
+            lbls = json.loads(raw_lbls) if raw_lbls else None
+            updated = agent_runner.update_proposal_inspection_spec(
+                pid,
+                intent=str(args.get("intent") or ""),
+                judgement_mode=str(args.get("judgement_mode") or ""),
+                annotation_engine=str(args.get("annotation_engine") or ""),
+                target_labels=lbls if isinstance(lbls, list) else None,
+            )
+            return {"ok": True, "inspection_spec": updated.get("inspection_spec"), "proposal": updated}
+        return await wrap_tool("set_inspection_spec", _do, args)
+
+    @claude_tool(
+        "trigger_vlm_annotate",
+        "按当前提案的检验规程与目标类别，直接调用 VLM 对第 1 张样图执行单板精标并将标注框写入右侧交互画布。",
+        {"proposal_id": int, "intent": str},
+    )
+    async def mcp_trigger_vlm(args):
+        def _do():
+            from hub.services import solution_router, vlm_annotator
+            pid = int(args.get("proposal_id") or 0)
+            prop = agent_runner.get_proposal(pid)
+            if not prop:
+                return {"error": f"提案 #{pid} 不存在"}
+            mp = prop.get("media_path") or ""
+            if not mp or not os.path.isfile(mp):
+                return {"error": "提案缺少可供 VLM 标注的样图"}
+            spec = prop.get("inspection_spec") or {}
+            res = vlm_annotator.pre_annotate_image(
+                mp,
+                scene_type=prop.get("scene_type") or "surface_defect",
+                intent=str(args.get("intent") or prop.get("input_intent") or ""),
+                use_vlm=True,
+                target_labels=spec.get("target_labels") or None,
+                board_crop_mode=spec.get("board_crop_mode") or "none",
+            )
+            if res.get("source") == "opencv_fallback":
+                return {"error": res.get("vlm_error") or "VLM 精标失败", "fallback_count": len(res.get("boxes") or [])}
+            updated = solution_router.update_proposal_annotations_and_reverify(pid, res["boxes"])
+            return {"ok": True, "source": res["source"], "box_count": len(res["boxes"]), "proposal": updated}
+        return await wrap_tool("trigger_vlm_annotate", _do, args)
+
+    @claude_tool(
         "start_maskflow_training",
-        "为当前提案发起 MaskFlow (SAM3+YOLO11) 深度学习训练任务（默认先 1 张试标校准）。chinese_labels 可直接传中文目标名（逗号或换行分隔，如 '白色接插件、黄色接插件'），mode 可选 detection 或 segmentation。",
-        {"proposal_id": int, "chinese_labels": str, "mode": str},
+        "为当前提案发起深度学习训练任务。annotation_engine 可选 ecc_transfer（刚体板件复用画布精标框自动迁移全批次样图，零 SAM3 猜词）或 sam3_pilot（通用 SAM3 1 张试标校准）。chinese_labels 可传中文目标名，mode 可选 detection 或 segmentation。",
+        {"proposal_id": int, "chinese_labels": str, "mode": str, "annotation_engine": str},
     )
     async def mcp_start_mf(args):
         def _do():
@@ -864,14 +911,23 @@ async def _run_claude_code_stream(
             mp = prop.get("media_path") or ""
             if not mp or not os.path.isfile(mp):
                 return {"error": "当前提案没有可用的参考素材文件"}
+            spec = prop.get("inspection_spec") or {}
+            ann_eng = (args.get("annotation_engine") or spec.get("annotation_engine") or "sam3_pilot").strip()
+            if ann_eng == "ecc_transfer" and not (prop.get("annotations") or []):
+                ann_eng = "sam3_pilot"
             job = maskflow_training.create_job(
                 prop["model_code"],
                 (args.get("mode") or "detection").strip(),
-                args.get("chinese_labels") or prop.get("input_intent") or "白色接插件",
+                args.get("chinese_labels") or "、".join(spec.get("target_labels") or []) or prop.get("input_intent") or "",
                 [],
                 proposal_media=mp,
                 proposal_id=pid,
-                pilot_first=True,
+                pilot_first=(ann_eng == "sam3_pilot"),
+                annotation_engine=ann_eng,
+                inspection_spec=spec,
+                template_annotations=prop.get("annotations") or None,
+                board_crop_mode=spec.get("board_crop_mode") or "none",
+                auto_epochs=True,
             )
             return {"ok": True, "job": job, "proposal": agent_runner.get_proposal(pid)}
         return await wrap_tool("start_maskflow_training", _do, args)
@@ -954,6 +1010,7 @@ async def _run_claude_code_stream(
             mcp_overview, mcp_results, mcp_defects, mcp_packs,
             mcp_inspect_img, mcp_get_mem, mcp_save_mem, mcp_stage_proposal,
             mcp_get_proposal, mcp_retest_proposal, mcp_update_annotations,
+            mcp_set_spec, mcp_trigger_vlm,
             mcp_override_route, mcp_start_mf, mcp_get_mf, mcp_refine_mf, mcp_confirm_mf,
             mcp_list_proposals, mcp_sql,
         ],
@@ -981,6 +1038,8 @@ async def _run_claude_code_stream(
             "mcp__vision_hub__get_proposal_detail",
             "mcp__vision_hub__retest_proposal",
             "mcp__vision_hub__update_proposal_annotations",
+            "mcp__vision_hub__set_inspection_spec",
+            "mcp__vision_hub__trigger_vlm_annotate",
             "mcp__vision_hub__override_proposal_route",
             "mcp__vision_hub__start_maskflow_training",
             "mcp__vision_hub__get_maskflow_status",

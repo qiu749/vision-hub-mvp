@@ -274,6 +274,10 @@ def _public(job, state):
         "labels": list(state["labels"]),
         "prompts": dict(state["labels"]),
         "mode": state["mode"],
+        "annotation_engine": state.get("annotation_engine", "sam3_pilot"),
+        "board_crop_mode": state.get("board_crop_mode", "none"),
+        "inspection_spec": state.get("inspection_spec") or {},
+        "ecc_stats": state.get("ecc_stats") or {},
         "sample_count": len(_samples(state)),
         "project_id": pid_remote,
         "project_name": state["project_name"],
@@ -349,24 +353,71 @@ def _parse_labels(lines):
 
 
 def _stage_samples(state, uploads, proposal_media=None):
+    from hub.services import inspection_spec as ispec
+
     folder = _sample_folder(state)
     folder.parent.mkdir(parents=True, exist_ok=True)
+    ann_engine = state.get("annotation_engine", "sam3_pilot")
+    crop_mode = state.get("board_crop_mode", "none")
+
     with TemporaryDirectory(prefix="intake-", dir=folder.parent) as temp:
         staging = Path(temp)
+        seq = [len(list(folder.glob("*.png"))) if folder.exists() else 0]
 
-        def stage(path):
-            if path.suffix.lower() not in IMAGE_EXTS | VIDEO_EXTS:
-                raise ValueError("请选择支持的照片或视频格式")
-            # Keep one frame per movie to avoid splitting a single capture across sets.
-            frame = _load_single_frame(str(path), max_w=16384)
-            ok, encoded = cv2.imencode(".png", frame)
+        def save_bgr(img_bgr, tag_prefix=""):
+            ok, encoded = cv2.imencode(".png", img_bgr)
             if not ok:
                 raise ValueError("无法编码样图")
             digest = hashlib.sha256(encoded).hexdigest()
-            (staging / f"{digest}.png").write_bytes(encoded.tobytes())
+            seq[0] += 1
+            # Prefix template frame with 000_ so samples[0] is deterministically the canonical Board #1 template!
+            fname = f"{tag_prefix}{digest[:24]}.png" if tag_prefix else f"{digest}.png"
+            (staging / fname).write_bytes(encoded.tobytes())
+
+        def stage(path, is_template_media=False):
+            if path.suffix.lower() not in IMAGE_EXTS | VIDEO_EXTS:
+                raise ValueError("请选择支持的照片或视频格式")
+            is_vid = path.suffix.lower() in VIDEO_EXTS
+            # For ECC rigid transfer on a video, automatically sample well-spaced frames & split 3-board shots!
+            if ann_engine == "ecc_transfer" and is_vid and is_template_media and not uploads:
+                cap = cv2.VideoCapture(str(path))
+                total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                if total_f >= 20:
+                    n_pick = 11 if crop_mode == "auto_split_3" else 22
+                    # Keep the last 10% frames untouched so engineers have unseen holdout frames if needed
+                    usable = max(1, int(total_f * 0.88))
+                    step = max(1, usable // n_pick)
+                    picked = 0
+                    for fidx in range(0, usable, step):
+                        if picked >= n_pick:
+                            break
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, fidx)
+                        ok_r, frm = cap.read()
+                        if not ok_r or frm is None:
+                            continue
+                        boards = ispec.detect_and_crop_boards(frm, crop_mode=crop_mode)
+                        for bi, b in enumerate(boards):
+                            # Prefix very first Board #1 as 0000_tmpl_ so template mapping is 100% deterministic
+                            pref = "0000_tmpl_" if (picked == 0 and bi == 0) else f"{picked:03d}_b{bi+1}_"
+                            save_bgr(b["bgr"], tag_prefix=pref)
+                        picked += 1
+                    cap.release()
+                    if picked > 0:
+                        return
+                cap.release()
+
+            # Standard single-frame intake (or split 3-board single photo for ECC transfer)
+            frame = _load_single_frame(str(path), max_w=16384)
+            if ann_engine == "ecc_transfer" and crop_mode == "auto_split_3":
+                boards = ispec.detect_and_crop_boards(frame, crop_mode="auto_split_3")
+                for bi, b in enumerate(boards):
+                    pref = "0000_tmpl_" if (is_template_media and bi == 0) else f"{seq[0]:03d}_b{bi+1}_"
+                    save_bgr(b["bgr"], tag_prefix=pref)
+            else:
+                save_bgr(frame, tag_prefix="0000_tmpl_" if (ann_engine == "ecc_transfer" and is_template_media) else "")
 
         if proposal_media:
-            stage(Path(proposal_media))
+            stage(Path(proposal_media), is_template_media=True)
         for filename, stream in uploads:
             suffix = Path(filename).suffix.lower()
             if suffix not in IMAGE_EXTS | VIDEO_EXTS:
@@ -376,7 +427,7 @@ def _stage_samples(state, uploads, proposal_media=None):
             local = upload_dir / f"sample{suffix}"
             with local.open("wb") as handle:
                 shutil.copyfileobj(stream, handle)
-            stage(local)
+            stage(local, is_template_media=False)
 
         fresh = [path for path in staging.glob("*.png") if not (folder / path.name).exists()]
         if not fresh:
@@ -384,6 +435,59 @@ def _stage_samples(state, uploads, proposal_media=None):
         folder.mkdir(exist_ok=True)
         for path in fresh:
             path.replace(folder / path.name)
+
+
+def _normalize_template_boxes_for_ecc(proposal_media: str, raw_boxes: list[dict], crop_mode: str) -> list[dict]:
+    """
+    Convert Canvas annotations (in 720px preview space) into normalized [0..1] boxes relative to
+    Template Sample #1 (accounting for auto_split_3 Board #1 crop if enabled).
+    """
+    from hub.services import inspection_spec as ispec
+
+    if not raw_boxes:
+        return []
+    full_bgr = _load_single_frame(proposal_media, max_w=16384) if (proposal_media and os.path.isfile(proposal_media)) else None
+    if full_bgr is None:
+        return []
+    fH, fW = full_bgr.shape[:2]
+    # Canvas coordinates live in max_w=720 frame
+    cW = min(720, fW)
+    cH = max(1, int(round(fH * cW / float(fW))))
+
+    if crop_mode == "auto_split_3":
+        boards = ispec.detect_and_crop_boards(full_bgr, crop_mode="auto_split_3")
+        bx1, by1, bx2, by2 = boards[0]["bbox"]
+        tW, tH = max(1, bx2 - bx1), max(1, by2 - by1)
+    else:
+        bx1, by1, tW, tH = 0, 0, fW, fH
+
+    out = []
+    for idx, b in enumerate(raw_boxes, start=1):
+        bb = b.get("bbox")
+        if not isinstance(bb, (list, tuple)) or len(bb) != 4:
+            continue
+        x1, y1, x2, y2 = [float(v) for v in bb]
+        # Map from Canvas (cW x cH) -> Full frame (fW x fH) -> Template crop (tW x tH)
+        if max(x1, y1, x2, y2) <= 1.05:
+            fx1, fy1, fx2, fy2 = x1 * fW, y1 * fH, x2 * fW, y2 * fH
+        else:
+            fx1, fy1, fx2, fy2 = x1 * fW / cW, y1 * fH / cH, x2 * fW / cW, y2 * fH / cH
+        # If board_crop_mode='auto_split_3', keep boxes that fall inside Board #1 (or map all if full board)
+        cx_f = (fx1 + fx2) / 2.0
+        if crop_mode == "auto_split_3" and not (bx1 - 15 <= cx_f <= bx1 + tW + 15):
+            continue
+        nx1 = max(0.0, min(1.0, (fx1 - bx1) / float(tW)))
+        ny1 = max(0.0, min(1.0, (fy1 - by1) / float(tH)))
+        nx2 = max(0.0, min(1.0, (fx2 - bx1) / float(tW)))
+        ny2 = max(0.0, min(1.0, (fy2 - by1) / float(tH)))
+        if (nx2 - nx1) < 0.005 or (ny2 - ny1) < 0.005:
+            continue
+        out.append({
+            "id": str(b.get("id") or f"slot_{idx}"),
+            "label": str(b.get("label") or f"目标_{idx}").strip(),
+            "bbox_norm": [round(nx1, 5), round(ny1, 5), round(nx2, 5), round(ny2, 5)],
+        })
+    return out
 
 
 def create_job(
@@ -397,6 +501,11 @@ def create_job(
     image_size=640,
     proposal_id=None,
     pilot_first=False,
+    annotation_engine="sam3_pilot",
+    inspection_spec=None,
+    template_annotations=None,
+    board_crop_mode="none",
+    auto_epochs=False,
 ):
     client = _client()
     code = model_code.strip().upper()
@@ -404,6 +513,23 @@ def create_job(
         raise ValueError("请填写料号并选择检测或分割")
     if not (1 <= epochs <= 1000 and 32 <= image_size <= 4096):
         raise ValueError("训练轮数需为 1–1000，图片尺寸需为 32–4096")
+
+    ann_eng = annotation_engine if annotation_engine in ("sam3_pilot", "ecc_transfer") else "sam3_pilot"
+    crop_m = board_crop_mode if board_crop_mode in ("none", "auto_split_3") else "none"
+    tmpl_norm = []
+    if ann_eng == "ecc_transfer":
+        if not template_annotations:
+            raise ValueError("刚体 ECC 迁移模式需要先在画布精标第 1 张样图（至少 1 个框）")
+        # If template_annotations already carry bbox_norm, keep directly; else map from Canvas coordinates
+        if all(isinstance(b.get("bbox_norm"), list) and len(b["bbox_norm"]) == 4 for b in template_annotations):
+            tmpl_norm = list(template_annotations)
+        else:
+            tmpl_norm = _normalize_template_boxes_for_ecc(proposal_media or "", template_annotations, crop_m)
+        if not tmpl_norm:
+            raise ValueError("画布中未找到可落在第 1 块板件内的有效标注框，请检查画布标注")
+        if not (label_lines or "").strip():
+            label_lines = "\n".join(dict.fromkeys(b["label"] for b in tmpl_norm))
+
     key = uuid.uuid4().hex
     state = {
         "key": key,
@@ -411,13 +537,22 @@ def create_job(
         "mode": mode,
         "labels": _parse_labels(label_lines),
         "train_epochs": epochs,
+        "train_epochs_auto": bool(auto_epochs),
         "image_size": image_size,
         "proposal_id": int(proposal_id) if proposal_id else None,
-        "pilot_first": bool(pilot_first),
-        "pilot_confirmed": not bool(pilot_first),
+        "annotation_engine": ann_eng,
+        "board_crop_mode": crop_m,
+        "inspection_spec": dict(inspection_spec or {}),
+        "template_annotations": tmpl_norm,
+        "pilot_first": bool(pilot_first) and ann_eng == "sam3_pilot",
+        "pilot_confirmed": (not bool(pilot_first)) or ann_eng == "ecc_transfer",
         "pilot_retry_count": 0,
         "project_name": f"{code} · Vision Hub {key[:8]}",
-        "detail": "等待上传样图并执行 1 张试标校准" if pilot_first else "等待上传样图",
+        "detail": (
+            "准备执行 SIFT/RANSAC/ECC 刚体对齐迁移标注"
+            if ann_eng == "ecc_transfer"
+            else ("等待上传样图并执行 1 张试标校准" if pilot_first else "等待上传样图")
+        ),
     }
     _stage_samples(state, uploads, proposal_media)
     now = db.now_str()
@@ -671,7 +806,134 @@ def _render_pilot_preview(client, job, state, pilot_file: dict) -> tuple[str, in
     return rel, box_count
 
 
+def _sync_annotations_ecc(client, job, state, files):
+    """
+    Rigid PCBA Auto-Transfer Engine:
+      Uses the Canvas-confirmed golden boxes on Template Sample #1, projects them via
+      SIFT+RANSAC+Edge-ECC onto every unannotated sample (auto-skipping missing parts!),
+      writes directly to MaskFlow /api/annotations/file/{id}, and approves them!
+    """
+    from hub.services import inspection_spec as ispec
+
+    tmpl_norm = state.get("template_annotations") or []
+    if not tmpl_norm:
+        _save(job, state, "failed", "ECC 迁移缺少模板框，请先在画布精标第 1 张")
+        return False
+
+    samples = _samples(state)
+    if not samples:
+        return True
+    sample_by_name = {p.name: p for p in samples}
+    tmpl_path = samples[0]
+    tmpl_bgr = cv2.imread(str(tmpl_path))
+    if tmpl_bgr is None:
+        _save(job, state, "failed", "无法读取第 1 张模板样图")
+        return False
+    tH, tW = tmpl_bgr.shape[:2]
+    golden_px = [
+        {
+            "id": b["id"],
+            "label": b["label"],
+            "bbox": [b["bbox_norm"][0] * tW, b["bbox_norm"][1] * tH, b["bbox_norm"][2] * tW, b["bbox_norm"][3] * tH],
+        }
+        for b in tmpl_norm
+    ]
+    label_names = list(state["labels"].keys())
+    label_to_id = {lbl: i for i, lbl in enumerate(label_names)}
+
+    attempted = set(state.get("attempted", []))
+    todo = [f for f in files if f["id"] not in attempted and f.get("status", "unannotated") == "unannotated"]
+    if not todo:
+        return True
+
+    _save(job, state, "annotating", f"正在用 SIFT+RANSAC+ECC 将画布精标框迁移至 {len(todo)} 张样图...")
+    transferred = 0
+    skipped_missing_total = 0
+    preview_tgt = None
+    preview_boxes = None
+
+    for item in todo:
+        fid = item["id"]
+        local_p = sample_by_name.get(item.get("name"))
+        if not local_p or not local_p.is_file():
+            continue
+        tgt_bgr = cv2.imread(str(local_p))
+        if tgt_bgr is None:
+            continue
+        H, W = tgt_bgr.shape[:2]
+        if local_p.name == tmpl_path.name:
+            kept = [{**b, "bbox": [int(round(v)) for v in b["bbox"]], "presence_sim": 1.0} for b in golden_px]
+            skipped = []
+        else:
+            M, _st = ispec.align_rigid_board(tmpl_bgr, tgt_bgr)
+            kept, skipped = ispec.project_boxes_with_presence_check(tmpl_bgr, tgt_bgr, golden_px, M)
+            if preview_tgt is None and kept:
+                preview_tgt = tgt_bgr
+                preview_boxes = kept
+        skipped_missing_total += len(skipped)
+        anns = []
+        for k, b in enumerate(kept):
+            x1, y1, x2, y2 = b["bbox"]
+            cid = label_to_id.get(b["label"], 0)
+            anns.append({
+                "id": f"ecc_{fid}_{k}",
+                "classId": cid,
+                "label": b["label"],
+                "bbox": {
+                    "cx": round(((x1 + x2) / 2.0) / float(W), 6),
+                    "cy": round(((y1 + y2) / 2.0) / float(H), 6),
+                    "width": round((x2 - x1) / float(W), 6),
+                    "height": round((y2 - y1) / float(H), 6),
+                },
+                "segment": None,
+                "confidence": 1.0,
+                "confirmed": True,
+            })
+        client.json("PUT", f"/api/annotations/file/{fid}", json={"fileId": fid, "width": W, "height": H, "annotations": anns})
+        try:
+            client.json("POST", f"/api/annotations/file/{fid}/approve", json={"comment": "Vision Hub ECC 刚体对齐迁移"})
+        except Exception:
+            pass
+        item["status"] = "confirmed"
+        attempted.add(fid)
+        transferred += 1
+
+    # Render side-by-side ECC transfer preview (Template #1 vs Projected Sample #2)
+    try:
+        vis_l = tmpl_bgr.copy()
+        for b in golden_px:
+            x1, y1, x2, y2 = [int(round(v)) for v in b["bbox"]]
+            cv2.rectangle(vis_l, (x1, y1), (x2, y2), (73, 210, 97), 3)
+        if preview_tgt is not None and preview_boxes is not None:
+            vis_r = preview_tgt.copy()
+            for b in preview_boxes:
+                x1, y1, x2, y2 = b["bbox"]
+                cv2.rectangle(vis_r, (x1, y1), (x2, y2), (56, 189, 248), 3)
+            vis_r = cv2.resize(vis_r, (vis_l.shape[1], vis_l.shape[0]))
+            combo = np.hstack([vis_l, vis_r])
+        else:
+            combo = vis_l
+        sc = min(1.0, 1080.0 / float(max(1, combo.shape[1])))
+        if sc < 1.0:
+            combo = cv2.resize(combo, (int(combo.shape[1] * sc), int(combo.shape[0] * sc)), interpolation=cv2.INTER_AREA)
+        rel = f"previews/PILOT_j{job['id']}_ecc.jpg"
+        out_p = Path(db.STORAGE_DIR) / rel
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(out_p), combo, [cv2.IMWRITE_JPEG_QUALITY, 86])
+        state["pilot_preview_rel"] = rel
+        state["pilot_box_count"] = len(golden_px)
+    except Exception:
+        pass
+
+    state["attempted"] = sorted(attempted)
+    state["ecc_stats"] = {"transferred_images": transferred, "skipped_missing_boxes": skipped_missing_total, "template_boxes": len(golden_px)}
+    _save(job, state, "preparing", f"ECC 刚体迁移完成（{transferred} 张已自动标定确认，跳过 {skipped_missing_total} 处空位），正在校验训练数据")
+    return True
+
+
 def _sync_annotations(client, job, state, files):
+    if state.get("annotation_engine") == "ecc_transfer":
+        return _sync_annotations_ecc(client, job, state, files)
     batch = state.get("batch")
     is_pilot_mode = bool(state.get("pilot_first")) and not bool(state.get("pilot_confirmed"))
     if not batch:
@@ -746,9 +1008,12 @@ def _sync_annotations(client, job, state, files):
 
 
 def _training_request(job, state):
+    epochs = int(state.get("train_epochs", 50))
+    if state.get("train_epochs_auto") and len(_samples(state)) < 50:
+        epochs = max(epochs, 80)
     return {
         "baseWeight": _BASE_WEIGHTS[state["mode"]],
-        "epochs": state.get("train_epochs", 50),
+        "epochs": epochs,
         "imageSize": state.get("image_size", 640),
         "confirmedOnly": True,
         "split": _SPLIT,
@@ -841,14 +1106,32 @@ def _auto_package_completed_job(client, job, state):
         return
 
     label_names = list(state["labels"].keys())
-    judgement_mode = infer_judgement_mode(label_names)
+    spec = state.get("inspection_spec") or {}
+    judgement_mode = spec.get("judgement_mode") or infer_judgement_mode(label_names)
+    board_crop_mode = state.get("board_crop_mode") or spec.get("board_crop_mode") or "none"
+    tmpl_norm = state.get("template_annotations") or []
+    canonical_slots = [
+        {
+            "id": b.get("id") or f"slot_{idx + 1}",
+            "expected_class": b["label"],
+            "bbox_norm": b["bbox_norm"],
+        }
+        for idx, b in enumerate(tmpl_norm)
+        if isinstance(b.get("bbox_norm"), list) and len(b["bbox_norm"]) == 4
+    ]
+    if judgement_mode == "slot_check" and not canonical_slots:
+        judgement_mode = "counting"
+
     expected_counts = None
-    if judgement_mode == "counting" and "dataset" in arts:
+    if judgement_mode in ("counting", "state_check") and "dataset" in arts:
         try:
             with client.request("GET", f"/api/trainings/{quote(state['run_id'], safe='')}/{arts['dataset']}") as dr:
                 expected_counts = _infer_expected_counts_from_dataset_zip(dr.content, label_names)
         except Exception:
             expected_counts = None
+    if expected_counts is None and tmpl_norm and judgement_mode in ("counting", "slot_check", "state_check"):
+        c_tmpl = Counter(b["label"] for b in tmpl_norm)
+        expected_counts = {lbl: int(c_tmpl[lbl]) for lbl in label_names if c_tmpl[lbl] > 0}
 
     samples = _samples(state)
     ref_path = str(samples[0]) if samples else ""
@@ -872,20 +1155,24 @@ def _auto_package_completed_job(client, job, state):
         "outputs": meta["outputs"],
         "dry_run_ms": meta["dry_run_ms"],
         "class_names": label_names,
+        "letterbox": protocol in ("yolo_det", "yolo_seg"),
     }
     params = {
         "scene_type": "surface_defect",
         "mode": "onnx",
         "onnx_protocol": protocol,
-        "anomaly_score_thresh": 0.45,
-        "conf_thresh": 0.45,
+        "anomaly_score_thresh": 0.40,
+        "conf_thresh": 0.40,
         "diff_thresh": 34,
         "min_defect_area": 65,
         "labels": label_names,
         "judgement_mode": judgement_mode,
+        "board_crop_mode": board_crop_mode,
     }
-    if judgement_mode == "counting" and expected_counts is not None:
+    if expected_counts is not None and judgement_mode != "defect":
         params["expected_counts"] = expected_counts
+    if canonical_slots and judgement_mode == "slot_check":
+        params["canonical_slots"] = canonical_slots
 
     model_code = job["model_code"]
     draft_zip_path = os.path.join(db.STORAGE_DIR, "packs", f"DRAFT_{model_code}_mf{job['id']}_{int(time.time())}.zip")
@@ -921,21 +1208,41 @@ def _auto_package_completed_job(client, job, state):
         return rel
 
     matrix = get_scene("surface_defect").run_guard_scenarios(loaded, loaded, ref_path, save_ov_fn=_save_ov)
+    # mAP50 Convergence Gate: block unconverged models from showing green guard_passed!
+    metrics_dict = state.get("metrics") or {}
+    map50 = metrics_dict.get("mAP50")
+    convergence_warning = ""
+    if isinstance(map50, (int, float)) and float(map50) < 0.55:
+        convergence_warning = f"验证集 mAP50={float(map50):.3f} 低于 0.55 门禁，模型尚未收敛，建议补充不同板件样图或提高训练轮数。"
+        matrix.append({
+            "key": "map50_gate", "group": "收敛门禁", "label": "验证集 mAP50 >= 0.55",
+            "expected": ">= 0.55", "before": "-", "actual": f"{float(map50):.3f}",
+            "ng_count": 1, "checked_steps": 1, "angle_deg": 0.0, "ecc": 1.0, "total_ms": 0.0,
+            "passed": False, "critical": True, "overview_rel": "",
+        })
     guard_ok = all(c["passed"] for c in matrix if c.get("critical", True))
     ov_rel = matrix[0]["overview_rel"] if matrix else ""
     now = db.now_str()
 
     # Upsert linked Proposal -> status='pending' (ready for 1-click Canary approval!)
     pid = state.get("proposal_id") or job.get("proposal_id")
+    mode_desc = {
+        "slot_check": f"槽位防错插+漏装 ({len(canonical_slots)} 槽位)",
+        "counting": f"部件计数 {json.dumps(expected_counts, ensure_ascii=False)}",
+        "state_check": "状态分类防反插/浮高",
+        "defect": "瑕疵检出即 NG",
+    }.get(judgement_mode, judgement_mode)
     diag = (
         f"MaskFlow 深度学习模型训练完成（{protocol} · 干跑 {meta['dry_run_ms']}ms），"
-        + (f"已自动启用部件计数模式 {json.dumps(expected_counts, ensure_ascii=False)}" if expected_counts else "已启用瑕疵检出即 NG 模式")
-        + f"，守护验证 {'全部通过' if guard_ok else '存在告警请核对'}。"
+        f"已按检验规程绑定「{mode_desc}」，守护验证 {'全部通过' if guard_ok else '存在告警请核对'}。"
+        + (f" {convergence_warning}" if convergence_warning else "")
     )
     after_clean = {
         "anomaly_score_thresh": params["anomaly_score_thresh"],
         "judgement_mode": judgement_mode,
         "expected_counts": expected_counts,
+        "canonical_slots": canonical_slots,
+        "board_crop_mode": board_crop_mode,
         "labels": label_names,
         "onnx_protocol": protocol,
     }

@@ -48,6 +48,71 @@ def _draw_surface_overlay(
     return vis
 
 
+_STATE_NG_KEYWORDS = ("_ng", "ng", "反插", "浮高", "歪斜", "不良", "异常", "破损", "漏焊", "虚焊")
+
+
+def _align_rigid_ref_to_cur(ref_bgr: np.ndarray | None, cur_bgr: np.ndarray) -> tuple[np.ndarray, float]:
+    """Fast SIFT+RANSAC rigid affine transform mapping ref_bgr coordinates -> cur_bgr coordinates."""
+    if ref_bgr is None or ref_bgr.size == 0 or cur_bgr.size == 0:
+        return np.eye(2, 3, dtype=np.float32), 0.0
+    try:
+        rH, rW = ref_bgr.shape[:2]
+        cH, cW = cur_bgr.shape[:2]
+        scale = min(1.0, 720.0 / float(max(rH, rW, cH, cW)))
+        g1 = cv2.cvtColor(cv2.resize(ref_bgr, (int(rW * scale), int(rH * scale))), cv2.COLOR_BGR2GRAY) if scale < 1.0 else cv2.cvtColor(ref_bgr, cv2.COLOR_BGR2GRAY)
+        g2 = cv2.cvtColor(cv2.resize(cur_bgr, (int(cW * scale), int(cH * scale))), cv2.COLOR_BGR2GRAY) if scale < 1.0 else cv2.cvtColor(cur_bgr, cv2.COLOR_BGR2GRAY)
+        sift = cv2.SIFT_create(nfeatures=1200)
+        kp1, des1 = sift.detectAndCompute(g1, None)
+        kp2, des2 = sift.detectAndCompute(g2, None)
+        if des1 is None or des2 is None or len(kp1) < 10 or len(kp2) < 10:
+            return np.eye(2, 3, dtype=np.float32), 0.0
+        knn = cv2.BFMatcher(cv2.NORM_L2).knnMatch(des1, des2, k=2)
+        good = [m for m, n in knn if m.distance < 0.72 * n.distance]
+        if len(good) < 8:
+            return np.eye(2, 3, dtype=np.float32), 0.0
+        pts1 = np.float32([kp1[m.queryIdx].pt for m in good]) / scale
+        pts2 = np.float32([kp2[m.trainIdx].pt for m in good]) / scale
+        M, mask = cv2.estimateAffinePartial2D(pts1, pts2, method=cv2.RANSAC, ransacReprojThreshold=4.0)
+        if M is None or (mask is not None and int(mask.sum()) < 8):
+            return np.eye(2, 3, dtype=np.float32), 0.0
+        ang = round(float(np.degrees(np.arctan2(M[1, 0], M[0, 0]))), 2)
+        return M.astype(np.float32), ang
+    except Exception:
+        return np.eye(2, 3, dtype=np.float32), 0.0
+
+
+def _split_boards_if_needed(bgr: np.ndarray, crop_mode: str) -> list[np.ndarray]:
+    """Keep Edge inference identical to single-board training when board_crop_mode='auto_split_3'."""
+    if crop_mode != "auto_split_3":
+        return [bgr]
+    H, W = bgr.shape[:2]
+    # Only split when incoming frame is a wide multi-board shot; single portrait board passes straight through
+    if W <= H * 1.08:
+        return [bgr]
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    fg = (((hsv[:, :, 0] >= 30) & (hsv[:, :, 0] <= 105) & (hsv[:, :, 1] >= 40)) | (hsv[:, :, 2] < 55)).astype(np.uint8) * 255
+    bdr = max(8, min(H, W) // 50)
+    fg[:bdr, :] = 0; fg[-bdr:, :] = 0; fg[:, :bdr] = 0; fg[:, -bdr:] = 0
+    fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, np.ones((35, 35), np.uint8))
+    cnts, _ = cv2.findContours(fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cnts:
+        return [bgr]
+    x, y, w, h = cv2.boundingRect(max(cnts, key=cv2.contourArea))
+    if w < W * 0.45 or h < H * 0.30:
+        return [bgr]
+    bw = w // 3
+    pad = max(12, int(bw * 0.05))
+    return [
+        bgr[max(0, y - pad):min(H, y + h + pad), max(0, x + i * bw - pad):min(W, x + (i + 1) * bw + pad)].copy()
+        for i in range(3)
+    ]
+
+
+def _is_state_ng_label(label: str) -> bool:
+    low = (label or "").strip().lower()
+    return any(low.endswith(k) or k in low for k in _STATE_NG_KEYWORDS)
+
+
 class _SurfaceDefectSession(BaseInspectionSession):
     def __init__(self, pack_data: dict):
         self.pack = pack_data
@@ -56,6 +121,131 @@ class _SurfaceDefectSession(BaseInspectionSession):
         self.params = pack_data["params"]
         self.onnx_runner = pack_data.get("onnx_runner")
         self.last_res = None
+
+    def _eval_onnx_board(self, bgr: np.ndarray, board_tag: str = "") -> tuple[str, list[dict], np.ndarray, dict, float]:
+        out = self.onnx_runner.infer(bgr, self.params)
+        detections = out["defects"]
+        defects = list(detections)
+        overall = out["overall"]
+        box_color = (68, 68, 239)
+        jmode = (self.params.get("judgement_mode") or "").strip().lower()
+        expected_counts = self.params.get("expected_counts")
+        canonical_slots = self.params.get("canonical_slots") or []
+        if not jmode:
+            if canonical_slots:
+                jmode = "slot_check"
+            elif expected_counts is not None:
+                jmode = "counting"
+            else:
+                jmode = "defect"
+
+        metrics = {
+            "mode": "onnx",
+            "judgement_mode": jmode,
+            "protocol": self.onnx_runner.protocol,
+            "score": out["score"],
+            "infer_ms": out["infer_ms"],
+            "detections": detections,
+        }
+        angle_deg = 0.0
+        ng_slot_boxes: list[dict] = []
+
+        if jmode == "slot_check" and canonical_slots:
+            H, W = bgr.shape[:2]
+            ref_h, ref_w = (self.ref_bgr.shape[:2] if self.ref_bgr is not None else (H, W))
+            M, angle_deg = _align_rigid_ref_to_cur(self.ref_bgr, bgr)
+            defects = []
+            slot_results = []
+            for idx, sl in enumerate(canonical_slots, start=1):
+                exp_cls = str(sl.get("expected_class") or sl.get("label") or "").strip()
+                slot_name = str(sl.get("id") or sl.get("slot") or f"Slot {idx}")
+                bb = sl.get("bbox_norm")
+                if isinstance(bb, (list, tuple)) and len(bb) == 4:
+                    rx1, ry1, rx2, ry2 = bb[0] * ref_w, bb[1] * ref_h, bb[2] * ref_w, bb[3] * ref_h
+                else:
+                    rx1, ry1, rx2, ry2 = [float(v) for v in (sl.get("bbox") or [0, 0, 10, 10])]
+                pts = np.array([[rx1, ry1, 1], [rx2, ry1, 1], [rx2, ry2, 1], [rx1, ry2, 1]], dtype=np.float32) @ M.T
+                sx1, sy1 = max(0.0, float(pts[:, 0].min())), max(0.0, float(pts[:, 1].min()))
+                sx2, sy2 = min(float(W - 1), float(pts[:, 0].max())), min(float(H - 1), float(pts[:, 1].max()))
+                best_det, best_iou = None, 0.0
+                for d in detections:
+                    dx1, dy1, dx2, dy2 = [float(v) for v in d["bbox"]]
+                    ix1, iy1, ix2, iy2 = max(sx1, dx1), max(sy1, dy1), min(sx2, dx2), min(sy2, dy2)
+                    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                    union = max(1.0, (sx2 - sx1) * (sy2 - sy1) + (dx2 - dx1) * (dy2 - dy1) - inter)
+                    iou = inter / union
+                    if iou > best_iou:
+                        best_iou, best_det = iou, d
+                if best_det is None or best_iou < 0.18:
+                    d_item = {
+                        "step": idx, "region": f"{board_tag}{slot_name}",
+                        "bbox": [int(sx1), int(sy1), int(sx2), int(sy2)],
+                        "reason": f"{board_tag}槽位 {slot_name} 漏装 {exp_cls}",
+                    }
+                    defects.append(d_item)
+                    ng_slot_boxes.append(d_item)
+                    slot_results.append({"slot": slot_name, "expected": exp_cls, "actual": "missing", "ok": False})
+                elif best_det["region"] != exp_cls:
+                    d_item = {
+                        "step": idx, "region": f"{board_tag}{slot_name}",
+                        "bbox": [int(sx1), int(sy1), int(sx2), int(sy2)],
+                        "reason": f"{board_tag}槽位 {slot_name} 错装：应 {exp_cls}，实检 {best_det['region']}",
+                    }
+                    defects.append(d_item)
+                    ng_slot_boxes.append(d_item)
+                    slot_results.append({"slot": slot_name, "expected": exp_cls, "actual": best_det["region"], "ok": False})
+                else:
+                    slot_results.append({"slot": slot_name, "expected": exp_cls, "actual": best_det["region"], "ok": True})
+            overall = "NG" if defects else "PASS"
+            box_color = (73, 190, 97)
+            metrics["slot_results"] = slot_results
+        elif jmode == "state_check":
+            ng_dets = [d for d in detections if _is_state_ng_label(d.get("region", ""))]
+            defects = [
+                {**d, "region": f"{board_tag}{d['region']}", "reason": f"{board_tag}检出不良状态 {d['region']} (conf={d.get('score', 0):.2f})"}
+                for d in ng_dets
+            ]
+            if expected_counts:
+                counts = Counter(item["region"] for item in detections)
+                for label, exp in expected_counts.items():
+                    if _is_state_ng_label(label):
+                        continue
+                    act = counts[label]
+                    if act != int(exp):
+                        defects.append({
+                            "step": 1, "region": f"{board_tag}{label}",
+                            "expected_count": int(exp), "detected_count": act,
+                            "reason": f"{board_tag}{label} 应有 {exp} 个，实检 {act} 个",
+                        })
+            overall = "NG" if defects else "PASS"
+            box_color = (73, 190, 97)
+        elif jmode == "counting" and expected_counts is not None:
+            counts = Counter(item["region"] for item in detections)
+            labels = dict.fromkeys((*expected_counts, *counts))
+            defects = []
+            for label in labels:
+                expected, actual = expected_counts.get(label, 0), counts[label]
+                if actual != expected:
+                    defects.append({
+                        "step": 1, "region": f"{board_tag}{label}", "expected_count": expected, "detected_count": actual,
+                        "reason": f"{board_tag}{label} 应有 {expected} 个，检出 {actual} 个",
+                    })
+            overall = "NG" if defects else "PASS"
+            box_color = (73, 190, 97)
+            metrics.update(expected_counts=expected_counts, detected_counts={label: counts[label] for label in labels})
+        else:
+            if board_tag:
+                defects = [{**d, "region": f"{board_tag}{d['region']}", "reason": f"{board_tag}{d['reason']}"} for d in defects]
+
+        vis = _draw_surface_overlay(
+            bgr, self.zones if jmode == "defect" else [], detections, heatmap=out.get("heatmap"),
+            box_color=box_color, seg_masks=out.get("seg_masks"),
+        )
+        for nb in ng_slot_boxes:
+            x1, y1, x2, y2 = nb["bbox"]
+            cv2.rectangle(vis, (x1, y1), (x2, y2), (68, 68, 239), 3)
+            cv2.putText(vis, "NG", (x1, max(16, y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (68, 68, 239), 2, cv2.LINE_AA)
+        return overall, defects, vis, metrics, angle_deg
 
     def process_frame(self, bgr: np.ndarray) -> dict:
         t0 = time.time()
@@ -75,45 +265,38 @@ class _SurfaceDefectSession(BaseInspectionSession):
                 "ng_count": 0, "angle_deg": 0.0, "ecc": 0.0, "status": "ENV_WARN", "events": [],
             }
 
-        # Mode A: ONNX Deep Learning Runtime
+        # Mode A: ONNX Deep Learning Runtime (supports single-board & auto_split_3 multi-board!)
         if self.onnx_runner is not None:
-            out = self.onnx_runner.infer(bgr, self.params)
-            detections = out["defects"]
-            defects = detections
-            overall = out["overall"]
-            box_color = (68, 68, 239)
-            metrics = {"mode": "onnx", "protocol": self.onnx_runner.protocol, "score": out["score"], "infer_ms": out["infer_ms"]}
-            expected_counts = self.params.get("expected_counts")
-            if expected_counts is not None:
-                counts = Counter(item["region"] for item in detections)
-                labels = dict.fromkeys((*expected_counts, *counts))
-                defects = []
-                for label in labels:
-                    expected, actual = expected_counts.get(label, 0), counts[label]
-                    if actual != expected:
-                        defects.append({
-                            "step": 1, "region": label, "expected_count": expected, "detected_count": actual,
-                            "reason": f"{label} 应有 {expected} 个，检出 {actual} 个",
-                        })
+            crop_mode = str(self.params.get("board_crop_mode") or "none")
+            boards = _split_boards_if_needed(bgr, crop_mode)
+            if len(boards) == 1:
+                overall, defects, vis, metrics, angle_deg = self._eval_onnx_board(boards[0])
+            else:
+                all_defects, vis_list, sub_metrics = [], [], []
+                angle_deg = 0.0
+                for b_idx, b_img in enumerate(boards, start=1):
+                    ov_i, def_i, vis_i, met_i, ang_i = self._eval_onnx_board(b_img, board_tag=f"[板#{b_idx}] ")
+                    all_defects.extend(def_i)
+                    vis_list.append(vis_i)
+                    sub_metrics.append({"board": b_idx, "overall": ov_i, "ng_count": len(def_i)})
+                    angle_deg = ang_i
+                defects = all_defects
                 overall = "NG" if defects else "PASS"
-                box_color = (73, 190, 97)
-                metrics.update(expected_counts=expected_counts, detected_counts={label: counts[label] for label in labels}, detections=detections)
+                th = min(v.shape[0] for v in vis_list)
+                vis = np.hstack([cv2.resize(v, (int(v.shape[1] * th / v.shape[0]), th)) for v in vis_list])
+                metrics = {"mode": "onnx", "board_crop_mode": crop_mode, "boards": sub_metrics, "judgement_mode": self.params.get("judgement_mode", "counting")}
 
-            vis = _draw_surface_overlay(
-                bgr, self.zones, detections, heatmap=out.get("heatmap"),
-                box_color=box_color, seg_masks=out.get("seg_masks"),
-            )
-            overview = np.hstack([self.ref_bgr, cv2.resize(vis, (self.ref_bgr.shape[1], self.ref_bgr.shape[0]))]) if self.ref_bgr is not None else vis
+            overview = np.hstack([self.ref_bgr, cv2.resize(vis, (self.ref_bgr.shape[1], self.ref_bgr.shape[0]))]) if (self.ref_bgr is not None and len(boards) == 1) else vis
             total_ms = round((time.time() - t0) * 1000.0, 1)
             self.last_res = {
-                "overall": overall, "ng_count": len(defects), "checked_steps": 1,
+                "overall": overall, "ng_count": len(defects), "checked_steps": len(boards),
                 "defects": defects, "ng_cards": [], "overview_bgr": overview,
-                "angle_deg": 0.0, "ecc": 1.0, "total_ms": total_ms,
+                "angle_deg": angle_deg, "ecc": 1.0, "total_ms": total_ms,
                 "metrics": metrics,
             }
             return {
-                "vis_bgr": vis, "step": 1, "total_steps": 1,
-                "ng_count": len(defects), "angle_deg": 0.0, "ecc": 1.0, "status": "OK", "events": defects,
+                "vis_bgr": vis, "step": 1, "total_steps": len(boards),
+                "ng_count": len(defects), "angle_deg": angle_deg, "ecc": 1.0, "status": "OK", "events": defects,
             }
 
         # Mode B: Illumination-Normalized Template Alignment Diff
@@ -319,8 +502,9 @@ class SurfaceDefectScene(SceneEngine):
                 "passed": r_dk["overall"] == "PASS", "critical": True, "overview_rel": _sv("onnx_dark", r_dk["overview_bgr"]),
             })
             exp_counts = cand_pack.get("params", {}).get("expected_counts")
+            jmode = (cand_pack.get("params", {}).get("judgement_mode") or "").strip().lower()
             dets = (r_ref.get("metrics") or {}).get("detections") or []
-            if exp_counts is not None and dets:
+            if (exp_counts is not None or jmode in ("slot_check", "state_check")) and dets:
                 miss_img = ref_bgr.copy()
                 bx1, by1, bx2, by2 = [int(v) for v in dets[0]["bbox"]]
                 pad = 6
@@ -338,6 +522,29 @@ class SurfaceDefectScene(SceneEngine):
                     "angle_deg": 0.0, "ecc": 1.0, "total_ms": r_miss["total_ms"],
                     "passed": r_miss["overall"] == "NG", "critical": True, "overview_rel": _sv("onnx_miss", r_miss["overview_bgr"]),
                 })
+            # Slot-Check Anti-Swap Redline: swap 2 detections of different classes -> MUST trigger NG!
+            if jmode == "slot_check" and len(dets) >= 2:
+                d_a = dets[0]
+                d_b = next((d for d in dets[1:] if d.get("region") != d_a.get("region")), None)
+                if d_b is not None:
+                    swap_img = ref_bgr.copy()
+                    ax1, ay1, ax2, ay2 = [max(0, int(v)) for v in d_a["bbox"]]
+                    bx1, by1, bx2, by2 = [max(0, int(v)) for v in d_b["bbox"]]
+                    if (ax2 - ax1) > 8 and (ay2 - ay1) > 8 and (bx2 - bx1) > 8 and (by2 - by1) > 8:
+                        pa = ref_bgr[ay1:ay2, ax1:ax2].copy()
+                        pb = ref_bgr[by1:by2, bx1:bx2].copy()
+                        swap_img[ay1:ay2, ax1:ax2] = cv2.resize(pb, (ax2 - ax1, ay2 - ay1))
+                        swap_img[by1:by2, bx1:bx2] = cv2.resize(pa, (bx2 - bx1, by2 - by1))
+                        r_sw = _run_one(swap_img)
+                        matrix.append({
+                            "key": "onnx_swap", "group": "防错插红线",
+                            "label": f"模拟错插互换 ({d_a.get('region')} <-> {d_b.get('region')})",
+                            "expected": "NG", "before": "拦截",
+                            "actual": "拦截" if r_sw["overall"] == "NG" else "漏检(PASS)",
+                            "ng_count": r_sw["ng_count"], "checked_steps": 1,
+                            "angle_deg": 0.0, "ecc": 1.0, "total_ms": r_sw["total_ms"],
+                            "passed": r_sw["overall"] == "NG", "critical": True, "overview_rel": _sv("onnx_swap", r_sw["overview_bgr"]),
+                        })
             return matrix
 
         # 1. Brightness drop -14%

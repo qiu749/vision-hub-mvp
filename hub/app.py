@@ -2165,11 +2165,37 @@ def api_proposal_step_image(proposal_id: int, step_no: int):
     return Response(content=buf.tobytes(), media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
+class UpdateInspectionSpecReq(BaseModel):
+    intent: str = ""
+    judgement_mode: str = ""
+    annotation_engine: str = ""
+    board_crop_mode: str = ""
+    target_labels: Optional[list[str]] = None
+
+
+@app.post("/api/proposals/{proposal_id}/inspection_spec")
+async def api_update_proposal_inspection_spec(proposal_id: int, req: UpdateInspectionSpecReq):
+    try:
+        return await asyncio.to_thread(
+            agent_runner.update_proposal_inspection_spec,
+            proposal_id,
+            intent=req.intent,
+            judgement_mode=req.judgement_mode,
+            annotation_engine=req.annotation_engine,
+            board_crop_mode=req.board_crop_mode,
+            target_labels=req.target_labels,
+        )
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
 @app.post("/api/vlm/annotate")
 async def api_vlm_annotate(req: VlmAnnotateReq):
     media_path = req.media_path
     scene_type = req.scene_type
     intent = req.intent
+    target_labels = None
+    board_crop_mode = "none"
     if req.proposal_id:
         prop = agent_runner.get_proposal(req.proposal_id)
         if not prop:
@@ -2177,9 +2203,21 @@ async def api_vlm_annotate(req: VlmAnnotateReq):
         media_path = media_path or prop.get("media_path", "")
         scene_type = scene_type or prop.get("scene_type", "terminal_wiring")
         intent = intent or prop.get("input_intent", "")
+        spec = prop.get("inspection_spec") or {}
+        target_labels = spec.get("target_labels") or None
+        board_crop_mode = spec.get("board_crop_mode") or "none"
     if not media_path or not os.path.isfile(media_path):
         raise HTTPException(400, "找不到可供标注的素材图像")
-    res = await asyncio.to_thread(vlm_annotator.pre_annotate_image, media_path, scene_type, intent, req.use_vlm)
+    res = await asyncio.to_thread(
+        vlm_annotator.pre_annotate_image,
+        media_path,
+        scene_type,
+        intent,
+        req.use_vlm,
+        120.0,
+        target_labels,
+        board_crop_mode,
+    )
     return res
 
 
@@ -2361,24 +2399,33 @@ def api_maskflow_jobs(proposal_id: Optional[int] = None, model_code: str = ""):
 def api_create_maskflow_job(
     model_code: str = Form(""),
     mode: str = Form("detection"),
-    labels: str = Form(...),
+    labels: str = Form(""),
     epochs: int = Form(50),
     image_size: int = Form(640),
     proposal_id: Optional[int] = Form(None),
     pilot_first: bool = Form(True),
+    annotation_engine: str = Form("sam3_pilot"),
+    board_crop_mode: str = Form(""),
     files: list[UploadFile] = File(default=[]),
 ):
     media = None
+    prop = None
     if proposal_id:
-        proposal = agent_runner.get_proposal(proposal_id)
-        media = (proposal or {}).get("media_path")
+        prop = agent_runner.get_proposal(proposal_id)
+        media = (prop or {}).get("media_path")
         if not media or not os.path.isfile(media):
             raise HTTPException(404, "提案的参考素材不存在")
-        model_code = model_code.strip() or proposal["model_code"]
+        model_code = model_code.strip() or prop["model_code"]
+    spec = (prop or {}).get("inspection_spec") or {}
+    eff_crop = board_crop_mode.strip() or spec.get("board_crop_mode") or "none"
+    tmpl_anns = (prop or {}).get("annotations") if annotation_engine == "ecc_transfer" else None
     try:
         return maskflow_training.create_job(
             model_code, mode, labels, [(file.filename or "", file.file) for file in files], media,
             epochs=epochs, image_size=image_size, proposal_id=proposal_id, pilot_first=pilot_first,
+            annotation_engine=annotation_engine, inspection_spec=spec,
+            template_annotations=tmpl_anns, board_crop_mode=eff_crop,
+            auto_epochs=(epochs == 50),
         )
     except maskflow_training.MaskFlowError as exc:
         raise HTTPException(exc.status, str(exc)) from exc

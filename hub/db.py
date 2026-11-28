@@ -233,6 +233,7 @@ def init_db():
     _ensure_column(conn, "ai_proposals", "annotations_json", "TEXT DEFAULT '[]'")
     _ensure_column(conn, "ai_proposals", "clarify_options_json", "TEXT DEFAULT '[]'")
     _ensure_column(conn, "ai_proposals", "timeline_json", "TEXT DEFAULT '[]'")
+    _ensure_column(conn, "ai_proposals", "inspection_spec_json", "TEXT DEFAULT '{}'")
     _ensure_column(conn, "training_jobs", "proposal_id", "INTEGER DEFAULT NULL")
 
     conn.commit()

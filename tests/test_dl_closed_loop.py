@@ -374,6 +374,98 @@ class DeepLearningClosedLoopTests(unittest.TestCase):
             self.assertEqual(pub["published"]["version"], "V1.0")
             self.assertEqual(pub["proposal"]["status"], "approved")
 
+    def test_inspection_spec_ecc_transfer_slot_check_and_map_gate(self):
+        from hub.services import inspection_spec
+
+        # 1. Task-first InspectionSpec compiler checks
+        sp_slot = inspection_spec.compile_inspection_spec("检查底部黄白接插件是否错插或漏装", scene_type="surface_defect")
+        self.assertEqual(sp_slot["judgement_mode"], "slot_check")
+        self.assertEqual(sp_slot["annotation_engine"], "ecc_transfer")
+
+        sp_state = inspection_spec.compile_inspection_spec("检查白色接插件是否反插或浮高", labels=["白色接插件"])
+        self.assertEqual(sp_state["judgement_mode"], "state_check")
+        self.assertEqual(sp_state["target_labels"], ["白色接插件_OK", "白色接插件_NG"])
+
+        sp_def = inspection_spec.compile_inspection_spec("检查表面划痕与油污")
+        self.assertEqual(sp_def["judgement_mode"], "defect")
+        self.assertEqual(sp_def["annotation_engine"], "sam3_pilot")
+
+        # 2. ECC rigid transfer + missing-part presence guard (skips missing part cleanly!)
+        tmpl = cv2.imdecode(np.frombuffer(_make_image_bytes(320, 240, (40, 40, 120, 120), tint=48), np.uint8), cv2.IMREAD_COLOR)
+        # Add a second distinct yellow connector on template
+        cv2.rectangle(tmpl, (180, 140), (260, 200), (40, 210, 245), -1)
+        # Target board: missing the white connector (replaced with green PCB) but yellow connector intact!
+        tgt = tmpl.copy()
+        cv2.rectangle(tgt, (38, 38), (122, 122), (48, 83, 48), -1)
+        golden = [
+            {"id": "S1", "label": "白色接插件", "bbox": [40, 40, 120, 120]},
+            {"id": "S2", "label": "黄色接插件", "bbox": [180, 140, 260, 200]},
+        ]
+        kept, skipped = inspection_spec.project_boxes_with_presence_check(tmpl, tgt, golden, np.eye(2, 3, dtype=np.float32))
+        self.assertEqual([b["label"] for b in kept], ["黄色接插件"])
+        self.assertEqual([b["label"] for b in skipped], ["白色接插件"])
+
+        # 3. Letterbox coordinate restoration + slot_check anti-swap redline!
+        class _FakeIO:
+            def __init__(self, name, shape):
+                self.name = name
+                self.shape = shape
+
+        class _FakeTwoClassSession:
+            def get_inputs(self):
+                return [_FakeIO("images", [1, 3, 640, 640])]
+
+            def get_outputs(self):
+                return [_FakeIO("output0", [1, 6, 64])]
+
+            def run(self, _outs, feed):
+                x = feed["images"][0]  # CHW RGB in [0,1] after 640x640 letterbox of 320x240 -> scale=2.0, pad_y=80
+                # Check top-left patch (40..120, 40..120) -> lb (80..240, 160..320)
+                # Check bot-right patch (180..260, 140..200) -> lb (360..520, 360..480)
+                det = np.zeros((1, 6, 64), dtype=np.float32)
+                p1 = x[:, 170:310, 90:230]   # RGB
+                p2 = x[:, 370:470, 370:510]
+                for idx, (patch, cx, cy, bw, bh) in enumerate([
+                    (p1, 160.0, 240.0, 160.0, 160.0),
+                    (p2, 440.0, 420.0, 160.0, 120.0),
+                ]):
+                    r_m, g_m, b_m = float(patch[0].mean()), float(patch[1].mean()), float(patch[2].mean())
+                    if r_m > 0.72 and g_m > 0.72 and b_m > 0.72:
+                        det[0, 0:4, idx] = [cx, cy, bw, bh]
+                        det[0, 4, idx] = 0.94  # class 0: 白色接插件
+                    elif r_m > 0.72 and g_m > 0.62 and b_m < 0.35:
+                        det[0, 0:4, idx] = [cx, cy, bw, bh]
+                        det[0, 5, idx] = 0.93  # class 1: 黄色接插件
+                return [det]
+
+        with mock.patch("core.runtime.onnx_runner.ort.InferenceSession", return_value=_FakeTwoClassSession()):
+            runner = OnnxModelRunner(b"FAKE_ONNX_2CLS" * 10, {"protocol": "yolo_det", "class_names": ["白色接插件", "黄色接插件"]})
+            self.assertTrue(runner.use_letterbox)
+            ref_path = os.path.join(db.STORAGE_DIR, "router_media", "slot_ref.png")
+            cv2.imwrite(ref_path, tmpl)
+            loaded_pack = {
+                "params": {
+                    "mode": "onnx",
+                    "onnx_protocol": "yolo_det",
+                    "labels": ["白色接插件", "黄色接插件"],
+                    "anomaly_score_thresh": 0.4,
+                    "judgement_mode": "slot_check",
+                    "canonical_slots": [
+                        {"id": "S1", "expected_class": "白色接插件", "bbox_norm": [40/320, 40/240, 120/320, 120/240]},
+                        {"id": "S2", "expected_class": "黄色接插件", "bbox_norm": [180/320, 140/240, 260/320, 200/240]},
+                    ],
+                },
+                "ref_bgr": tmpl,
+                "onnx_bytes": b"FAKE_ONNX_2CLS" * 10,
+                "onnx_spec": {"protocol": "yolo_det", "class_names": ["白色接插件", "黄色接插件"]},
+                "onnx_runner": runner,
+                "plugin_ns": {},
+            }
+            cases = surface_defect.SurfaceDefectScene().run_guard_scenarios(loaded_pack, loaded_pack, ref_path)
+            keys = [c["key"] for c in cases]
+            self.assertIn("onnx_swap", keys)
+            self.assertTrue(all(c["passed"] for c in cases), f"Slot-check guard cases failed: {cases}")
+
 
 if __name__ == "__main__":
     unittest.main()

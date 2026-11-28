@@ -1005,7 +1005,7 @@ def build_plugin_from_overrides(model_code: str, overrides: dict, notes: str = "
             lines.append(f'    params["{k}"] = {int(round(float(v)))}')
         else:
             lines.append(f'    params["{k}"] = {json.dumps(str(v), ensure_ascii=False)}')
-    if "judgement_mode" in overrides and overrides["judgement_mode"] in ("counting", "defect"):
+    if "judgement_mode" in overrides and overrides["judgement_mode"] in ("counting", "defect", "slot_check", "state_check"):
         jm = overrides["judgement_mode"]
         lines.append(f'    params["judgement_mode"] = {json.dumps(jm)}')
         if jm == "defect":
@@ -1017,6 +1017,8 @@ def build_plugin_from_overrides(model_code: str, overrides: dict, notes: str = "
         elif isinstance(ec, dict):
             clean_ec = {str(ck): max(0, int(cv)) for ck, cv in ec.items()}
             lines.append(f'    params["expected_counts"] = {json.dumps(clean_ec, ensure_ascii=False)}')
+    if "board_crop_mode" in overrides and overrides["board_crop_mode"] in ("none", "auto_split_3"):
+        lines.append(f'    params["board_crop_mode"] = {json.dumps(overrides["board_crop_mode"])}')
     if not lines:
         lines.append("    pass")
 
@@ -1168,9 +1170,24 @@ def _row_to_proposal(r) -> dict:
     d["annotations"] = json.loads(d.pop("annotations_json", "[]") or "[]")
     d["clarify_options"] = json.loads(d.pop("clarify_options_json", "[]") or "[]")
     d["timeline"] = json.loads(d.pop("timeline_json", "[]") or "[]")
+    raw_spec = json.loads(d.pop("inspection_spec_json", "{}") or "{}")
     d["guard_passed"] = bool(d.get("guard_passed"))
     sc = d.get("scene_type") or "led_marquee"
     d["scene_type"] = sc
+    if raw_spec:
+        d["inspection_spec"] = raw_spec
+    elif sc in ("terminal_wiring", "surface_defect", "need_training_data"):
+        try:
+            from hub.services import inspection_spec
+            d["inspection_spec"] = inspection_spec.compile_inspection_spec(
+                d.get("input_intent") or d.get("title") or "",
+                scene_type=sc,
+                existing_annotations=d["annotations"] or None,
+            )
+        except Exception:
+            d["inspection_spec"] = {}
+    else:
+        d["inspection_spec"] = {}
     d["proposal_kind"] = d.get("proposal_kind") or "tune"
     try:
         eng = get_scene(sc)
@@ -1231,6 +1248,50 @@ def get_proposal(proposal_id: int) -> dict | None:
     r = conn.execute("SELECT * FROM ai_proposals WHERE id=?", (proposal_id,)).fetchone()
     conn.close()
     return _row_to_proposal(r) if r else None
+
+
+def update_proposal_inspection_spec(
+    proposal_id: int,
+    *,
+    intent: str = "",
+    judgement_mode: str = "",
+    annotation_engine: str = "",
+    board_crop_mode: str = "",
+    target_labels: list[str] | None = None,
+) -> dict:
+    """Compile and persist a structured InspectionSpec + Annotation Task Contract on a proposal."""
+    from hub.services import inspection_spec
+    from core.scenes.terminal_wiring import _load_single_frame
+
+    prop = get_proposal(proposal_id)
+    if not prop:
+        raise ValueError(f"提案 #{proposal_id} 不存在")
+    eff_intent = intent.strip() or prop.get("input_intent") or prop.get("title") or ""
+    sample_bgr = None
+    mp = prop.get("media_path") or ""
+    if mp and os.path.isfile(mp) and not board_crop_mode:
+        try:
+            sample_bgr = _load_single_frame(mp, max_w=1280)
+        except Exception:
+            sample_bgr = None
+    spec = inspection_spec.compile_inspection_spec(
+        eff_intent,
+        scene_type=prop.get("scene_type") or "surface_defect",
+        labels=target_labels,
+        existing_annotations=prop.get("annotations") or None,
+        sample_bgr=sample_bgr,
+        judgement_mode_override=judgement_mode,
+        annotation_engine_override=annotation_engine,
+        board_crop_override=board_crop_mode,
+    )
+    conn = db.get_conn()
+    conn.execute(
+        "UPDATE ai_proposals SET input_intent=?, inspection_spec_json=?, updated_at=? WHERE id=?",
+        (eff_intent, json.dumps(spec, ensure_ascii=False), db.now_str(), int(proposal_id)),
+    )
+    conn.commit()
+    conn.close()
+    return get_proposal(proposal_id)
 
 
 def save_proposal(
