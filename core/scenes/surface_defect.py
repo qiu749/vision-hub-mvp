@@ -419,9 +419,10 @@ class SurfaceDefectScene(SceneEngine):
 
     def get_param_schema(self) -> list[dict]:
         return [
+            {"key": "conf_thresh", "label": "ONNX 置信度阈值", "type": "float", "min": 0.10, "max": 0.95, "step": 0.05, "default": 0.35, "desc": "YOLO/ONNX 目标检测置信度门限"},
             {"key": "diff_thresh", "label": "差分灰度阈值", "type": "int", "min": 12, "max": 120, "step": 2, "default": 34, "desc": "模板差分模式：像素变化超过该值判定为异常"},
             {"key": "min_defect_area", "label": "最小瑕疵面积(px)", "type": "int", "min": 16, "max": 800, "step": 10, "default": 65, "desc": "过滤微小噪点，大于该面积判定为不良"},
-            {"key": "anomaly_score_thresh", "label": "ONNX 异常分阈值", "type": "float", "min": 0.10, "max": 0.95, "step": 0.05, "default": 0.50, "desc": "ONNX 模型置信度/异常热力图判定门限"},
+            {"key": "anomaly_score_thresh", "label": "ONNX 异常分阈值", "type": "float", "min": 0.10, "max": 0.95, "step": 0.05, "default": 0.50, "desc": "ONNX 异常热力图判定门限"},
         ]
 
     def build_template(self, media_path: str, config: dict | None = None) -> dict:

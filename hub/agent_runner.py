@@ -987,8 +987,9 @@ def build_plugin_from_overrides(model_code: str, overrides: dict, notes: str = "
         schema = []
     schema_map = {f["key"]: f for f in schema}
 
-    # Include both scene schema keys and legacy TUNABLE_PARAM_KEYS
-    ordered_keys = list(dict.fromkeys([f["key"] for f in schema] + list(TUNABLE_PARAM_KEYS)))
+    # Include scene schema keys, ONNX runtime keys, and legacy TUNABLE_PARAM_KEYS
+    onnx_extra_keys = ("conf_thresh", "anomaly_score_thresh", "slot_presence_thresh")
+    ordered_keys = list(dict.fromkeys([f["key"] for f in schema] + list(onnx_extra_keys) + list(TUNABLE_PARAM_KEYS)))
     for k in ordered_keys:
         if k not in overrides or overrides[k] is None:
             continue
