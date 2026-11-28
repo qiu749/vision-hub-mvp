@@ -1022,21 +1022,36 @@ function onWsMsg(sid, d) {
   }
   if (d.type === 'frame') {
     document.getElementById(`live-img-${sid}`).src = 'data:image/jpeg;base64,' + d.jpg_b64;
-    if (ST[sid].componentCount === null) {
+    if (d.continuous) {
+      document.getElementById(`m-step-${sid}`).textContent = d.total_frames ? `${d.frame_idx} / ${d.total_frames} 帧` : `第 ${d.frame_idx || 1} 帧`;
+      if (d.infer_ms !== undefined) document.getElementById(`m-ang-${sid}`).textContent = `${Number(d.infer_ms).toFixed(0)} ms`;
+    } else if (ST[sid].componentCount === null) {
       document.getElementById(`m-step-${sid}`).textContent = `${d.step} / ${d.total_steps}`;
       document.getElementById(`m-ang-${sid}`).textContent = d.aligned ? `${d.angle_deg>=0?'+':''}${d.angle_deg}°` : '追踪中';
     }
     document.getElementById(`m-ng-${sid}`).textContent = d.ng_count;
     document.getElementById(`m-ng-${sid}`).style.color = d.ng_count > 0 ? 'var(--red)' : 'var(--text)';
     if (d.total_frames) document.getElementById(`prog-${sid}`).style.width = Math.min(100, d.frame_idx * 100 / d.total_frames).toFixed(1) + '%';
-    else if (d.total_steps) document.getElementById(`prog-${sid}`).style.width = Math.min(100, d.step * 100 / d.total_steps).toFixed(1) + '%';
+    else if (d.total_steps && !d.continuous) document.getElementById(`prog-${sid}`).style.width = Math.min(100, d.step * 100 / d.total_steps).toFixed(1) + '%';
     if (d.ng_count > 0) {
       document.getElementById(`v-banner-${sid}`).className = 'verdict-banner vb-ng';
       document.getElementById(`v-big-${sid}`).textContent = `NG (${d.ng_count})`;
       document.getElementById(`v-big-${sid}`).style.color = '#f87171';
+      if (d.continuous) document.getElementById(`v-sub-${sid}`).textContent = `实时视频检测中 · 当前帧检出 ${d.ng_count} 项异常`;
+    } else if (d.continuous) {
+      document.getElementById(`v-banner-${sid}`).className = 'verdict-banner vb-pass';
+      document.getElementById(`v-big-${sid}`).textContent = 'LIVE PASS';
+      document.getElementById(`v-big-${sid}`).style.color = '#34d399';
+      document.getElementById(`v-sub-${sid}`).textContent = '实时视频检测中 · 当前帧全部正常';
     }
     if (d.events && d.events.length) {
-      d.events.forEach(ev => logLine(sid, ev.status === 'NG' ? `<span class="ev-ng">NG  Step ${ev.step}: ${ev.reason}</span>` : `<span class="ev-ok">OK  Step ${ev.step}</span>`));
+      const sig = d.events.map(ev => `${ev.step}:${ev.reason}`).join('|');
+      if (!d.continuous || ST[sid]._lastEvSig !== sig) {
+        ST[sid]._lastEvSig = sig;
+        d.events.forEach(ev => logLine(sid, ev.status === 'NG' ? `<span class="ev-ng">NG  ${d.continuous ? `帧#${d.frame_idx || 1}` : `Step ${ev.step}`}: ${ev.reason}</span>` : `<span class="ev-ok">OK  Step ${ev.step}</span>`));
+      }
+    } else if (d.continuous) {
+      ST[sid]._lastEvSig = '';
     }
     return;
   }

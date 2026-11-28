@@ -1157,7 +1157,11 @@ def _apply_tilt(raw: np.ndarray) -> np.ndarray:
 
 
 def _inspection_frame_message(out: dict, *, auto_done: bool, **progress) -> dict:
-    _, buf = cv2.imencode(".jpg", out["vis_bgr"], [cv2.IMWRITE_JPEG_QUALITY, 75])
+    vis = out["vis_bgr"]
+    if vis is not None and vis.shape[1] > 960:
+        nh = max(1, int(round(vis.shape[0] * 960.0 / vis.shape[1])))
+        vis = cv2.resize(vis, (960, nh), interpolation=cv2.INTER_AREA)
+    _, buf = cv2.imencode(".jpg", vis, [cv2.IMWRITE_JPEG_QUALITY, 78])
     return {
         "type": "frame",
         "jpg_b64": base64.b64encode(buf.tobytes()).decode("ascii"),
@@ -1250,16 +1254,18 @@ async def ws_hikvision_stream(ws: WebSocket):
             reader = None
             return
 
-        # Inspect mode: feed every frame from network stream into scene-appropriate inspection session
+        # Inspect mode: continuous real-time video stream inspection for ALL scene types
         scene_type = pack["manifest"].get("scene_type", "led_marquee")
-        single_frame = pack["manifest"].get("input_mode") == "single_frame"
+        per_frame_scene = pack["manifest"].get("input_mode") == "single_frame"
         session = get_scene(scene_type).create_session(pack, fps=fps)
-        send_every = max(1, int(round(fps / 18.0)))
+        send_every = 1 if per_frame_scene else max(1, int(round(fps / 18.0)))
+        infer_stride = max(1, int(round(fps / 8.0))) if per_frame_scene else 1
         idx = 0
         frm = first_frame
         rec_path = os.path.join(CACHE_DIR, f"rec_{st.station_id}_{int(time.time())}.mp4")
         rh, rw = first_frame.shape[:2]
         writer = cv2.VideoWriter(rec_path, cv2.VideoWriter_fourcc(*"mp4v"), max(10.0, min(60.0, fps)), (rw, rh))
+        last_out = None
 
         while not stop_requested and frm is not None:
             idx += 1
@@ -1269,15 +1275,23 @@ async def ws_hikvision_stream(ws: WebSocket):
                 if frm.shape[1] == rw and frm.shape[0] == rh:
                     writer.write(frm)
 
-            out = await asyncio.to_thread(session.process_frame, frm)
-            auto_done = single_frame or out.get("auto_done", False)
-            should_push = (idx % send_every == 0) or out["events"] or auto_done
-            if should_push:
-                await ws.send_json(_inspection_frame_message(out, auto_done=auto_done, frame_idx=idx, total_frames=0))
+            if not per_frame_scene or idx == 1 or (idx % infer_stride == 0):
+                t_inf = time.time()
+                out = await asyncio.to_thread(session.process_frame, frm)
+                infer_ms = round((time.time() - t_inf) * 1000.0, 1)
+                last_out = out
+                auto_done = out.get("auto_done", False) if not per_frame_scene else False
+                should_push = (idx % send_every == 0) or out["events"] or auto_done
+                if should_push:
+                    await ws.send_json(_inspection_frame_message(
+                        out, auto_done=auto_done, frame_idx=idx, total_frames=0,
+                        infer_ms=infer_ms, continuous=per_frame_scene,
+                    ))
+                    await check_stop()
+                if auto_done:
+                    break
+            else:
                 await check_stop()
-
-            if auto_done:
-                break
 
             frm = await asyncio.to_thread(reader.read)
             if frm is None:
@@ -1337,10 +1351,12 @@ async def ws_stream_video(ws: WebSocket):
         fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
 
         scene_type = pack["manifest"].get("scene_type", "led_marquee")
-        single_frame = pack["manifest"].get("input_mode") == "single_frame"
-        total_frames = 1 if single_frame else int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        per_frame_scene = pack["manifest"].get("input_mode") == "single_frame"
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         session = get_scene(scene_type).create_session(pack, fps=fps)
-        send_every = max(1, int(round(fps / 20.0)))
+        send_every = 1 if per_frame_scene else max(1, int(round(fps / 20.0)))
+        # For per-frame ONNX/alignment scenes, sample ~6-8 FPS across the video so playback stays real-time & fluid
+        infer_stride = max(1, int(round(fps / (6.0 * max(0.5, min(3.0, speed)))))) if per_frame_scene else 1
         frame_interval = (1.0 / max(10.0, fps)) / max(0.25, speed)
 
         idx = 0
@@ -1363,23 +1379,29 @@ async def ws_stream_video(ws: WebSocket):
                 break
             idx += 1
 
+            if per_frame_scene and idx > 1 and (idx % infer_stride != 0):
+                continue
+
             if simulate_tilt:
                 raw = _apply_tilt(raw)
 
             t_proc = time.time()
             out = await asyncio.to_thread(session.process_frame, raw)
+            infer_ms = round((time.time() - t_proc) * 1000.0, 1)
 
-            should_push = single_frame or (idx % send_every == 0) or out["events"]
+            should_push = per_frame_scene or (idx % send_every == 0) or out["events"]
             if should_push:
-                await ws.send_json(_inspection_frame_message(out, auto_done=single_frame, frame_idx=idx, total_frames=total_frames))
+                await ws.send_json(_inspection_frame_message(
+                    out, auto_done=False, frame_idx=idx, total_frames=total_frames,
+                    infer_ms=infer_ms, continuous=per_frame_scene,
+                ))
                 await check_stop()
-            if single_frame:
-                break
 
             elapsed = time.time() - t_proc
-            wait_s = frame_interval - elapsed
+            target_dt = frame_interval * (infer_stride if per_frame_scene else 1)
+            wait_s = target_dt - elapsed
             if wait_s > 0.002:
-                await asyncio.sleep(min(wait_s, 0.06))
+                await asyncio.sleep(min(wait_s, 0.12))
 
         if idx == 0 and not stop_requested:
             await ws.send_json({"type": "error", "msg": f"视频没有可读画面：{filename}"})
@@ -1423,7 +1445,7 @@ async def ws_live_camera(ws: WebSocket):
                 sn = msg.get("sn", "")
                 fps = float(msg.get("fps", 15.0))
                 scene_type = pack["manifest"].get("scene_type", "led_marquee")
-                single_frame = pack["manifest"].get("input_mode") == "single_frame"
+                per_frame_scene = pack["manifest"].get("input_mode") == "single_frame"
                 scene = get_scene(scene_type)
                 session_options = {}
                 if scene_type == "led_marquee" and msg.get("bg_jpg_b64"):
@@ -1437,9 +1459,13 @@ async def ws_live_camera(ws: WebSocket):
                 frame_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
                 if frame_bgr is None:
                     continue
+                t_inf = time.time()
                 out = await asyncio.to_thread(session.process_frame, frame_bgr)
-                auto_done = single_frame or out.get("auto_done", False)
-                await ws.send_json(_inspection_frame_message(out, auto_done=auto_done))
+                infer_ms = round((time.time() - t_inf) * 1000.0, 1)
+                auto_done = out.get("auto_done", False) if not per_frame_scene else False
+                await ws.send_json(_inspection_frame_message(
+                    out, auto_done=auto_done, infer_ms=infer_ms, continuous=per_frame_scene,
+                ))
                 if auto_done:
                     final_res = await asyncio.to_thread(session.finalize)
                     final_msg = await asyncio.to_thread(_report_final_to_hub, st, pack, final_res, sn)
