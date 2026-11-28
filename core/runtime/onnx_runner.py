@@ -239,33 +239,40 @@ class OnnxModelRunner:
             sx = W / float(self.input_w)
             sy = H / float(self.input_h)
             boxes, scores, cids, mask_coeffs = [], [], [], []
-            for row in raw:
-                if cols < 5:
-                    continue
-                cx, cy, bw, bh = float(row[0]), float(row[1]), float(row[2]), float(row[3])
-                # Handle normalized [0..1] exports cleanly
-                if max(cx, cy, bw, bh) <= 1.5 and max(self.input_w, self.input_h) > 16:
-                    cx *= self.input_w; cy *= self.input_h; bw *= self.input_w; bh *= self.input_h
-                cls_scores = row[4 : 4 + num_cls]
-                cid = int(np.argmax(cls_scores))
-                sc = float(cls_scores[cid])
-                if sc < score_thresh:
-                    continue
-                if use_lb:
-                    x1 = max(0, int(round((cx - bw / 2.0 - lb_px) / lb_scale)))
-                    y1 = max(0, int(round((cy - bh / 2.0 - lb_py) / lb_scale)))
-                    x2 = min(W, int(round((cx + bw / 2.0 - lb_px) / lb_scale)))
-                    y2 = min(H, int(round((cy + bh / 2.0 - lb_py) / lb_scale)))
-                else:
-                    x1 = max(0, int((cx - bw / 2.0) * sx))
-                    y1 = max(0, int((cy - bh / 2.0) * sy))
-                    x2 = min(W, int((cx + bw / 2.0) * sx))
-                    y2 = min(H, int((cy + bh / 2.0) * sy))
-                boxes.append([x1, y1, max(1, x2 - x1), max(1, y2 - y1)])
-                scores.append(sc)
-                cids.append(cid)
-                if nm > 0:
-                    mask_coeffs.append(row[4 + num_cls : 4 + num_cls + nm])
+            if cols >= 5 and raw.shape[0] > 0:
+                cls_mat = raw[:, 4 : 4 + num_cls]
+                best_cids = np.argmax(cls_mat, axis=1)
+                best_scs = cls_mat[np.arange(raw.shape[0]), best_cids]
+                keep_mask = best_scs >= score_thresh
+                if np.any(keep_mask):
+                    sub = raw[keep_mask]
+                    sub_cids = best_cids[keep_mask]
+                    sub_scs = best_scs[keep_mask]
+                    cx = sub[:, 0].astype(np.float32)
+                    cy = sub[:, 1].astype(np.float32)
+                    bw = sub[:, 2].astype(np.float32)
+                    bh = sub[:, 3].astype(np.float32)
+                    # Handle normalized [0..1] exports cleanly
+                    if max(self.input_w, self.input_h) > 16 and float(np.max(sub[:, :4])) <= 1.5:
+                        cx = cx * self.input_w; cy = cy * self.input_h
+                        bw = bw * self.input_w; bh = bh * self.input_h
+                    if use_lb:
+                        x1a = np.clip(np.rint((cx - bw * 0.5 - lb_px) / lb_scale), 0, W).astype(np.int32)
+                        y1a = np.clip(np.rint((cy - bh * 0.5 - lb_py) / lb_scale), 0, H).astype(np.int32)
+                        x2a = np.clip(np.rint((cx + bw * 0.5 - lb_px) / lb_scale), 0, W).astype(np.int32)
+                        y2a = np.clip(np.rint((cy + bh * 0.5 - lb_py) / lb_scale), 0, H).astype(np.int32)
+                    else:
+                        x1a = np.clip((cx - bw * 0.5) * sx, 0, W).astype(np.int32)
+                        y1a = np.clip((cy - bh * 0.5) * sy, 0, H).astype(np.int32)
+                        x2a = np.clip((cx + bw * 0.5) * sx, 0, W).astype(np.int32)
+                        y2a = np.clip((cy + bh * 0.5) * sy, 0, H).astype(np.int32)
+                    for i in range(sub.shape[0]):
+                        x1, y1, x2, y2 = int(x1a[i]), int(y1a[i]), int(x2a[i]), int(y2a[i])
+                        boxes.append([x1, y1, max(1, x2 - x1), max(1, y2 - y1)])
+                        scores.append(float(sub_scs[i]))
+                        cids.append(int(sub_cids[i]))
+                        if nm > 0:
+                            mask_coeffs.append(sub[i, 4 + num_cls : 4 + num_cls + nm])
             keep = cv2.dnn.NMSBoxes(boxes, scores, score_thresh, 0.45) if boxes else []
             keep_ids = keep.flatten().tolist() if len(keep) > 0 else []
             defects = []
