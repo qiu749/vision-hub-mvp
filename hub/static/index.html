@@ -366,7 +366,7 @@
   .model-head h4 { font-size: 15px; font-weight: 650; }
   .model-spec { font-size: 12px; color: var(--muted); white-space: nowrap; }
   .model-note { font-size: 12px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .model-actions { display: flex; gap: 8px; margin-top: auto; padding-top: 10px; border-top: 1px solid var(--border); }
+  .model-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: auto; padding-top: 10px; border-top: 1px solid var(--border); }
 
   /* OPTICAL SCAN STAGE (used in Wizard & AI Workbench) */
   .scan-frame {
@@ -1956,22 +1956,26 @@ async function refreshAll() {
     const ap = m.active_pack;
     const sc = (ap && ap.scene_type) || m.scene_type || 'led_marquee';
     const scName = SCENE_BADGES[sc] || sc;
+    const mcEsc = escHtml(m.model_code);
     return `
     <div class="model-card">
-      <div class="model-media" onclick="${ap && ap.preview_path ? `openImgModal('${m.model_code} ${ap.version}', '/api/files/${ap.preview_path}')` : ''}">
+      <div class="model-media" onclick="${ap && ap.preview_path ? `openImgModal('${mcEsc} ${escHtml(ap.version)}', '/api/files/${ap.preview_path}')` : ''}">
         ${ap && ap.preview_path ? `<img src="/api/files/${ap.preview_path}" />` : '<span style="color:var(--muted);">待建模</span>'}
-        <span class="ver-tag">${ap ? `${ap.version} · ${scName}` : scName}</span>
+        <span class="ver-tag">${ap ? `${escHtml(ap.version)} · ${scName}` : scName}</span>
       </div>
       <div class="model-body">
         <div class="model-head">
-          <h4>${m.model_code}</h4>
-          <span class="model-spec">${ap ? (sc === 'led_marquee' ? `${ap.step_count} 步 · ${ap.fps} fps` : `${ap.step_count} 区域 · ${scName}`) : '-'}</span>
+          <h4 style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${mcEsc}">${mcEsc}</h4>
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+            <span class="model-spec">${ap ? (sc === 'led_marquee' ? `${ap.step_count} 步 · ${ap.fps} fps` : `${ap.step_count} 区域 · ${scName}`) : '-'}</span>
+            <button class="btn btn-text btn-xs" style="color:#fca5a5;padding:2px 6px;" title="删除该料号及全部算法版本" onclick="deleteModelByIdx(${idx})">删除</button>
+          </div>
         </div>
-        <div class="model-note">${ap ? (ap.notes || '自动建模模板') : '待生成算法包'}</div>
+        <div class="model-note">${ap ? escHtml(ap.notes || '自动建模模板') : '待生成算法包'}</div>
         <div class="model-actions">
           ${ap ? `<button class="btn btn-primary btn-sm" style="flex:1" onclick="assignPackSelected(${ap.id})">下发工位</button>` : ''}
-          ${ap && sc === 'led_marquee' ? `<button class="btn btn-sm" onclick="openPackVerifyModal(${ap.id}, '${m.model_code}', '${ap.version}', '/api/files/${ap.preview_path}')">预览与测试</button>` : ''}
-          ${ap ? `<button class="btn btn-sm" onclick="launchWorkbench('${m.model_code}', ${ap.id})">AI 调优</button>` : ''}
+          ${ap && sc === 'led_marquee' ? `<button class="btn btn-sm" onclick="openPackVerifyModal(${ap.id}, '${mcEsc}', '${escHtml(ap.version)}', '/api/files/${ap.preview_path}')">预览与测试</button>` : ''}
+          ${ap ? `<button class="btn btn-sm" onclick="launchWorkbench('${mcEsc}', ${ap.id})">AI 调优</button>` : ''}
           <button class="btn btn-sm" onclick="openVersionDrawer(${idx})">版本 (${m.packs.length})</button>
         </div>
       </div>
@@ -2830,23 +2834,65 @@ async function doUploadZip() {
 
 function openVersionDrawer(idx) {
   const m = cacheStudio[idx];
+  if (!m) return;
   const stId = document.getElementById('studio-target-st')?.value || 'STATION-01';
-  const rows = m.packs.map(p => `
+  const rows = m.packs.length ? m.packs.map(p => `
     <tr>
-      <td style="font-weight:600;">${p.version}</td>
+      <td style="font-weight:600;">${escHtml(p.version)}</td>
       <td><span class="tag ${p.status==='published'?'tag-pass':''}">${p.status==='published'?'现行':'归档'}</span></td>
-      <td style="color:var(--text-2);">${p.source==='antigravity_ai'?'AI 调优':'自动建模'}</td>
-      <td style="color:var(--muted);">${p.notes}</td>
+      <td style="color:var(--text-2);">${p.source==='antigravity_ai'?'AI 调优':(p.source==='ecc_dl_closed_loop'?'ECC 深度闭环':(p.source==='onnx_import'?'ONNX 导入':'自动建模'))}</td>
+      <td style="color:var(--muted);">${escHtml(p.notes || '')}</td>
       <td style="white-space:nowrap;">
         <button class="btn btn-xs" onclick="assignPack('${stId}', ${p.id});closeModal()">下发</button>
         ${p.status!=='published'?`<button class="btn btn-xs" onclick="publishPack(${p.id});closeModal()">回滚</button>`:''}
         <a class="btn btn-xs" href="/api/packs/${p.id}/download">下载</a>
+        <button class="btn btn-xs" style="color:#fca5a5;" onclick="deletePackVersion(${p.id}, '${escHtml(m.model_code)}', '${escHtml(p.version)}')">删除</button>
       </td>
     </tr>
-  `).join('');
+  `).join('') : '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:18px;">该料号暂无已生成算法包</td></tr>';
   openModal(`${m.model_code} · 版本管理`, `
     <table><thead><tr><th>版本</th><th>状态</th><th>来源</th><th>说明</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>
+    <div style="display:flex;justify-content:flex-end;margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
+      <button class="btn btn-sm" style="color:#fca5a5;border-color:rgba(239,68,68,0.35);" onclick="deleteModelByCode('${escHtml(m.model_code)}')">删除整个料号及全部版本</button>
+    </div>
   `);
+}
+
+async function deletePackVersion(packId, modelCode, version) {
+  const usedBy = (cacheStations || []).filter(s => Number(s.target_pack_id) === Number(packId)).map(s => s.station_id);
+  const warn = usedBy.length ? `\n注意：工位 ${usedBy.join(', ')} 当前正指向该版本，删除后将自动切回其他版本或清空。` : '';
+  if (!confirm(`确认永久删除算法包 ${modelCode} ${version} 及其 .zip 文件吗？${warn}`)) return;
+  try {
+    await api(`/api/packs/${packId}`, { method: 'DELETE' });
+    showToast(`已删除算法包 ${modelCode} ${version}`);
+    await refreshAll();
+    const nextIdx = cacheStudio.findIndex(x => x.model_code === modelCode);
+    if (nextIdx >= 0 && cacheStudio[nextIdx].packs.length) openVersionDrawer(nextIdx);
+    else closeModal();
+  } catch (e) {
+    showToast(e.message, 4500);
+  }
+}
+
+function deleteModelByIdx(idx) {
+  const m = cacheStudio[idx];
+  if (m) deleteModelByCode(m.model_code);
+}
+
+async function deleteModelByCode(modelCode) {
+  const m = (cacheStudio || []).find(x => x.model_code === modelCode);
+  const packIds = new Set((m?.packs || []).map(p => Number(p.id)));
+  const usedBy = (cacheStations || []).filter(s => packIds.has(Number(s.target_pack_id))).map(s => s.station_id);
+  const warn = usedBy.length ? `\n注意：工位 ${usedBy.join(', ')} 当前正在使用该料号，删除后将自动解绑。` : '';
+  if (!confirm(`确认永久删除料号「${modelCode}」及其全部 ${m?.packs?.length || 0} 个算法版本和素材记录吗？${warn}`)) return;
+  try {
+    const r = await api(`/api/models/${encodeURIComponent(modelCode)}`, { method: 'DELETE' });
+    showToast(`已删除料号 ${modelCode}（清理 ${r.deleted_packs || 0} 个算法包）`);
+    closeModal();
+    await refreshAll();
+  } catch (e) {
+    showToast(e.message, 4500);
+  }
 }
 
 async function assignPack(stId, packId) {

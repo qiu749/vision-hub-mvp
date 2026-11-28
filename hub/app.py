@@ -832,6 +832,90 @@ def get_models_studio():
     return list(by_code.values())
 
 
+def _safe_remove_storage_file(path_str: str):
+    if not path_str:
+        return
+    try:
+        norm_root = os.path.normpath(db.STORAGE_DIR)
+        full = path_str if os.path.isabs(path_str) else os.path.join(db.STORAGE_DIR, path_str)
+        norm_full = os.path.normpath(full)
+        if norm_full.startswith(norm_root) and os.path.isfile(norm_full):
+            os.remove(norm_full)
+    except Exception:
+        pass
+
+
+@app.delete("/api/packs/{pack_id}")
+def delete_pack(pack_id: int):
+    conn = db.get_conn()
+    p = conn.execute("SELECT * FROM packs WHERE id=?", (pack_id,)).fetchone()
+    if not p:
+        conn.close()
+        raise HTTPException(404, "算法包不存在")
+    mc = p["model_code"]
+    ver = p["version"]
+    zip_path = p["zip_path"]
+    was_published = (p["status"] == "published")
+
+    # Find fallback pack for the same model if any remains
+    fallback = conn.execute(
+        "SELECT id FROM packs WHERE model_code=? AND id!=? ORDER BY (status='published') DESC, id DESC LIMIT 1",
+        (mc, pack_id),
+    ).fetchone()
+    fallback_id = fallback["id"] if fallback else None
+
+    if was_published and fallback_id:
+        conn.execute("UPDATE packs SET status='published' WHERE id=?", (fallback_id,))
+
+    # Safely detach or fallback any station referencing this pack
+    conn.execute(
+        "UPDATE stations SET target_pack_id=?, canary_total=0, canary_done=0, consec_ng=0 WHERE target_pack_id=?",
+        (fallback_id, pack_id),
+    )
+    conn.execute("UPDATE stations SET lkg_pack_id=NULL WHERE lkg_pack_id=?", (pack_id,))
+    conn.execute("DELETE FROM packs WHERE id=?", (pack_id,))
+    conn.commit()
+    conn.close()
+
+    _safe_remove_storage_file(zip_path)
+    return {
+        "ok": True,
+        "deleted_pack_id": pack_id,
+        "model_code": mc,
+        "version": ver,
+        "promoted_pack_id": fallback_id if was_published else None,
+    }
+
+
+@app.delete("/api/models/{model_code}")
+def delete_model(model_code: str):
+    code = model_code.strip()
+    if not code:
+        raise HTTPException(400, "缺少料号编码")
+    conn = db.get_conn()
+    packs = conn.execute("SELECT id, zip_path, preview_path FROM packs WHERE model_code=?", (code,)).fetchall()
+    pack_ids = [r["id"] for r in packs]
+    for pid in pack_ids:
+        conn.execute(
+            "UPDATE stations SET target_pack_id=NULL, canary_total=0, canary_done=0, consec_ng=0 WHERE target_pack_id=?",
+            (pid,),
+        )
+        conn.execute("UPDATE stations SET lkg_pack_id=NULL WHERE lkg_pack_id=?", (pid,))
+    conn.execute("DELETE FROM packs WHERE model_code=?", (code,))
+    conn.execute("DELETE FROM videos WHERE model_code=?", (code,))
+    conn.execute("DELETE FROM annotations WHERE model_code=?", (code,))
+    conn.execute("DELETE FROM training_jobs WHERE model_code=?", (code,))
+    conn.execute("DELETE FROM ai_proposals WHERE model_code=?", (code,))
+    conn.execute("DELETE FROM models WHERE model_code=?", (code,))
+    conn.commit()
+    conn.close()
+
+    for r in packs:
+        _safe_remove_storage_file(r["zip_path"])
+        _safe_remove_storage_file(r["preview_path"])
+    return {"ok": True, "model_code": code, "deleted_packs": len(pack_ids)}
+
+
 @app.get("/api/results")
 def list_results(limit: int = 80, overall: str = "", model_code: str = "", q: str = ""):
     conn = db.get_conn()
