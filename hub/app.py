@@ -2519,13 +2519,66 @@ def api_approve_proposal(proposal_id: int, req: ApproveProposalReq):
         raise HTTPException(400, str(e))
 
 
+@app.post("/api/proposals/archive_all")
+def api_archive_all_proposals():
+    conn = db.get_conn()
+    cur = conn.execute(
+        """UPDATE ai_proposals SET status='archived', updated_at=?
+           WHERE status IN ('pending', 'needs_clarify', 'planning', 'need_training_data', 'training_active')""",
+        (db.now_str(),),
+    )
+    cnt = cur.rowcount
+    conn.commit()
+    conn.close()
+    return {"ok": True, "archived_count": cnt}
+
+
+@app.post("/api/proposals/clear_archived")
+def api_clear_archived_proposals():
+    conn = db.get_conn()
+    cur = conn.execute(
+        "DELETE FROM ai_proposals WHERE status IN ('archived', 'dismissed', 'approved', 'error')"
+    )
+    cnt = cur.rowcount
+    conn.commit()
+    conn.close()
+    return {"ok": True, "deleted_count": cnt}
+
+
+@app.post("/api/proposals/{proposal_id}/archive")
+def api_archive_proposal(proposal_id: int):
+    conn = db.get_conn()
+    conn.execute("UPDATE ai_proposals SET status='archived', updated_at=? WHERE id=?", (db.now_str(), proposal_id))
+    conn.commit()
+    conn.close()
+    return {"ok": True, "id": proposal_id, "status": "archived"}
+
+
+@app.post("/api/proposals/{proposal_id}/restore")
+def api_restore_proposal(proposal_id: int):
+    conn = db.get_conn()
+    conn.execute("UPDATE ai_proposals SET status='pending', updated_at=? WHERE id=?", (db.now_str(), proposal_id))
+    conn.commit()
+    conn.close()
+    return {"ok": True, "id": proposal_id, "status": "pending"}
+
+
+@app.delete("/api/proposals/{proposal_id}")
+def api_delete_proposal(proposal_id: int):
+    conn = db.get_conn()
+    conn.execute("DELETE FROM ai_proposals WHERE id=?", (proposal_id,))
+    conn.commit()
+    conn.close()
+    return {"ok": True, "id": proposal_id}
+
+
 @app.post("/api/proposals/{proposal_id}/dismiss")
 def api_dismiss_proposal(proposal_id: int):
     conn = db.get_conn()
-    conn.execute("UPDATE ai_proposals SET status='dismissed', updated_at=? WHERE id=?", (db.now_str(), proposal_id))
+    conn.execute("UPDATE ai_proposals SET status='archived', updated_at=? WHERE id=?", (db.now_str(), proposal_id))
     conn.commit()
     conn.close()
-    return {"ok": True}
+    return {"ok": True, "status": "archived"}
 
 
 @app.get("/api/memory")

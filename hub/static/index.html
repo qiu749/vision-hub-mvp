@@ -1381,7 +1381,13 @@
             <button class="cl-icon-btn" style="padding:4px 8px;font-size:12px;" onclick="toggleAgHistory()">收起</button>
           </div>
           <div class="ag-sess-list" style="display:flex;flex-direction:column;gap:4px;">
-            <div class="inbox-sec-head">待审提案 INBOX</div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;padding:6px 6px 4px;">
+              <div class="seg" id="inbox-tab-seg" style="padding:1px;">
+                <button class="active" style="padding:3px 7px;font-size:11px;" data-it="pending" onclick="switchInboxTab('pending')">待审 <span id="inbox-pend-cnt">0</span></button>
+                <button style="padding:3px 7px;font-size:11px;" data-it="archived" onclick="switchInboxTab('archived')">已归档 <span id="inbox-arch-cnt">0</span></button>
+              </div>
+              <button class="cl-icon-btn" id="inbox-bulk-btn" style="padding:2px 6px;font-size:11px;display:none;" onclick="onInboxBulkAction()">全部归档</button>
+            </div>
             <div id="ag-inbox-list" style="display:flex;flex-direction:column;gap:3px;margin-bottom:8px;"></div>
             <div class="inbox-sec-head" style="border-top:1px solid var(--border);padding-top:10px;">历史对话</div>
             <div id="ag-sess-list" style="display:flex;flex-direction:column;gap:2px;"></div>
@@ -1457,6 +1463,7 @@
                   <button class="active" style="white-space:nowrap;padding:4px 8px;" data-t="matrix" onclick="switchPropSubTab('matrix')">验证矩阵</button>
                   <button style="white-space:nowrap;padding:4px 8px;" data-t="code" onclick="switchPropSubTab('code')">代码</button>
                 </div>
+                <button class="cl-icon-btn" id="prop-archive-btn" style="padding:4px 7px;flex-shrink:0;" onclick="toggleArchiveActiveProposal()">归档</button>
                 <button class="cl-icon-btn" style="padding:4px 7px;flex-shrink:0;" onclick="closeAgSidePane()">收起</button>
               </div>
             </div>
@@ -1859,12 +1866,13 @@ async function refreshAll() {
   const [dash, studio, packs, stations, cfg, desk, recent, allProps, sysHealth] = await Promise.all([
     api('/api/dashboard'), api('/api/models/studio'), api('/api/packs'),
     api('/api/stations'), api('/api/agent_config'), api('/api/desktop_videos'),
-    api('/api/results?limit=6'), api('/api/proposals?limit=25').catch(() => []),
+    api('/api/results?limit=6'), api('/api/proposals?limit=50').catch(() => []),
     api('/api/system/health').catch(() => null),
   ]);
   cacheStudio = studio; cachePacks = packs; cacheStations = stations; cacheDesktop = desk; cacheRecent = recent;
   AG.allProposals = allProps || [];
   AG.pendingProposals = (allProps || []).filter(p => ['pending', 'needs_clarify', 'planning', 'need_training_data', 'training_active'].includes(p.status));
+  AG.archivedProposals = (allProps || []).filter(p => ['archived', 'dismissed', 'approved', 'error'].includes(p.status));
   renderPendingProposalIndicators();
   renderAgInboxList();
 
@@ -2973,6 +2981,8 @@ const AG = {
   liveTurn: null,
   context: null,
   pendingProposals: [],
+  archivedProposals: [],
+  inboxTab: 'pending',
   activeProposal: null,
   sideMode: '',
   pendingFile: null,
@@ -3216,7 +3226,8 @@ function renderPendingProposalIndicators() {
       document.getElementById('ov-ai-cnt').textContent = `AI 待审提案 (${list.length})`;
       document.getElementById('ov-ai-desc').textContent = `${p.title} · 守护矩阵 ${okCnt}/${(p.matrix || []).length} ${p.guard_passed ? '红线通过' : '需复核红线'}`;
       document.getElementById('ov-ai-open-btn').onclick = () => { goView('analytics'); openProposalArtifact(p); };
-      document.getElementById('ov-ai-dismiss-btn').onclick = () => dismissProposal(p.id);
+      const ovDis = document.getElementById('ov-ai-dismiss-btn');
+      if (ovDis) { ovDis.textContent = '归档'; ovDis.onclick = () => archiveProposal(p.id); }
     } else {
       strip.style.display = 'none';
     }
@@ -3235,7 +3246,7 @@ function renderPendingProposalIndicators() {
         </div>
         <div style="display:flex;gap:6px;">
           <button class="btn btn-primary btn-xs" onclick="openProposalArtifact(${p.id})">打开验证面板 →</button>
-          <button class="btn btn-xs" onclick="dismissProposal(${p.id})">忽略</button>
+          <button class="btn btn-xs" onclick="archiveProposal(${p.id})">归档</button>
         </div>`;
     } else {
       banner.style.display = 'none';
@@ -3273,16 +3284,38 @@ function switchPropSubTab(t) {
   document.getElementById('prop-body-code').style.display = (t === 'code') ? 'flex' : 'none';
 }
 
+function switchInboxTab(tab) {
+  AG.inboxTab = tab === 'archived' ? 'archived' : 'pending';
+  document.querySelectorAll('#inbox-tab-seg button').forEach(b => b.classList.toggle('active', b.dataset.it === AG.inboxTab));
+  AG._lastInboxSig = '';
+  renderAgInboxList();
+}
+
 function renderAgInboxList() {
   const el = document.getElementById('ag-inbox-list');
   if (!el) return;
-  const list = AG.pendingProposals || [];
+  const pend = AG.pendingProposals || [];
+  const arch = AG.archivedProposals || [];
+  const pCnt = document.getElementById('inbox-pend-cnt');
+  const aCnt = document.getElementById('inbox-arch-cnt');
+  if (pCnt) pCnt.textContent = pend.length;
+  if (aCnt) aCnt.textContent = arch.length;
+
+  const isArch = AG.inboxTab === 'archived';
+  const list = isArch ? arch : pend;
+  const bulkBtn = document.getElementById('inbox-bulk-btn');
+  if (bulkBtn) {
+    bulkBtn.style.display = list.length ? 'inline-flex' : 'none';
+    bulkBtn.textContent = isArch ? '清空归档' : '全部归档';
+  }
+
   const activeId = AG.activeProposal ? AG.activeProposal.id : 0;
-  const sig = JSON.stringify([activeId, list.map(p => [p.id, p.status, p.scene_type, p.model_code, p.title])]);
+  const sig = JSON.stringify([AG.inboxTab, activeId, list.map(p => [p.id, p.status, p.scene_type, p.model_code, p.title])]);
   if (AG._lastInboxSig === sig) return;
   AG._lastInboxSig = sig;
+
   if (!list.length) {
-    el.innerHTML = '<div style="padding:8px 10px;font-size:11.5px;color:var(--muted);">暂无待审提案</div>';
+    el.innerHTML = `<div style="padding:10px;font-size:11.5px;color:var(--muted);text-align:center;">${isArch ? '暂无已归档提案' : '暂无待审提案'}</div>`;
     return;
   }
   const stMap = {
@@ -3291,10 +3324,22 @@ function renderAgInboxList() {
     pending: ['待审批', 'tag-pass'],
     need_training_data: ['需补数据', 'tag-warn'],
     training_active: ['深度学习中', 'tag-blue'],
+    approved: ['已发布', 'tag-pass'],
+    archived: ['已归档', ''],
+    dismissed: ['已归档', ''],
+    error: ['异常', 'tag-ng'],
   };
   el.innerHTML = list.map(p => {
     const [stLbl, stCls] = stMap[p.status] || [p.status, ''];
     const active = activeId === p.id;
+    const actBtns = isArch
+      ? `<div style="display:flex;gap:4px;margin-top:3px;justify-content:flex-end;">
+           ${p.status !== 'approved' ? `<button class="btn btn-xs" style="padding:1px 6px;font-size:10.5px;" onclick="event.stopPropagation();restoreProposal(${p.id})">恢复</button>` : ''}
+           <button class="btn btn-xs" style="padding:1px 6px;font-size:10.5px;color:#fca5a5;" onclick="event.stopPropagation();deleteProposalPermanent(${p.id})">删除</button>
+         </div>`
+      : `<div style="display:flex;gap:4px;margin-top:3px;justify-content:flex-end;">
+           <button class="btn btn-xs" style="padding:1px 6px;font-size:10.5px;" onclick="event.stopPropagation();archiveProposal(${p.id})">归档</button>
+         </div>`;
     return `
       <div class="inbox-item ${active ? 'active' : ''}" onclick="openInboxProposal(${p.id}, '${escHtml(p.session_id || '')}')">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
@@ -3302,6 +3347,7 @@ function renderAgInboxList() {
           <span class="tag ${stCls}" style="font-size:10px;padding:1px 6px;">${stLbl}</span>
         </div>
         <div style="font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escHtml(SCENE_BADGES[p.scene_type] || p.scene_type)} · ${escHtml(p.input_intent || p.title || '')}</div>
+        ${actBtns}
       </div>`;
   }).join('');
 }
@@ -3408,6 +3454,8 @@ async function openProposalArtifact(propOrId) {
     const stTag = document.getElementById('prop-status-tag');
     const stTextMap = {
       approved: ['已发布', 'tag-pass'],
+      archived: ['已归档', ''],
+      dismissed: ['已归档', ''],
       planning: ['AI 规划中', 'tag-blue'],
       needs_clarify: ['需确认目标', 'tag-warn'],
       need_training_data: ['需补采样本', 'tag-warn'],
@@ -3417,6 +3465,12 @@ async function openProposalArtifact(propOrId) {
     const [lbl, cls] = stTextMap[p.status] || (p.guard_passed ? ['待审批', 'tag-blue'] : ['红线告警', 'tag-ng']);
     stTag.className = 'tag ' + cls;
     stTag.textContent = lbl;
+    const archBtn = document.getElementById('prop-archive-btn');
+    if (archBtn) {
+      const isArchState = p.status === 'archived' || p.status === 'dismissed';
+      archBtn.style.display = p.status === 'approved' ? 'none' : 'inline-flex';
+      archBtn.textContent = isArchState ? '恢复' : '归档';
+    }
 
     const sc = p.scene_type || 'led_marquee';
     document.getElementById('prop-scene-badge').textContent = p.scene_display_name || SCENE_BADGES[sc] || sc;
@@ -3841,13 +3895,63 @@ async function approveActiveProposal() {
   }
 }
 
-async function dismissProposal(pid) {
+async function archiveProposal(pid) {
   try {
-    await api(`/api/proposals/${pid}/dismiss`, { method: 'POST' });
+    await api(`/api/proposals/${pid}/archive`, { method: 'POST' });
     if (AG.activeProposal && AG.activeProposal.id === pid) closeAgSidePane();
-    showToast('已忽略该提案');
-    refreshAll();
+    AG._lastInboxSig = '';
+    showToast(`提案 #${pid} 已归档，可在收件箱「已归档」随时恢复`);
+    await refreshAll();
   } catch (e) { showToast(e.message, 3500); }
+}
+
+async function restoreProposal(pid) {
+  try {
+    await api(`/api/proposals/${pid}/restore`, { method: 'POST' });
+    AG._lastInboxSig = '';
+    showToast(`提案 #${pid} 已恢复到待审收件箱`);
+    await refreshAll();
+    if (AG.activeProposal && AG.activeProposal.id === pid) await openProposalArtifact(pid);
+  } catch (e) { showToast(e.message, 3500); }
+}
+
+async function deleteProposalPermanent(pid) {
+  try {
+    await api(`/api/proposals/${pid}`, { method: 'DELETE' });
+    if (AG.activeProposal && AG.activeProposal.id === pid) closeAgSidePane();
+    AG._lastInboxSig = '';
+    showToast(`已永久删除归档提案 #${pid}`);
+    await refreshAll();
+  } catch (e) { showToast(e.message, 3500); }
+}
+
+async function toggleArchiveActiveProposal() {
+  if (!AG.activeProposal) return;
+  const isArch = AG.activeProposal.status === 'archived' || AG.activeProposal.status === 'dismissed';
+  if (isArch) await restoreProposal(AG.activeProposal.id);
+  else await archiveProposal(AG.activeProposal.id);
+}
+
+async function onInboxBulkAction() {
+  try {
+    if (AG.inboxTab === 'archived') {
+      if (!confirm('确认永久清空全部已归档提案吗？')) return;
+      const r = await api('/api/proposals/clear_archived', { method: 'POST' });
+      if (AG.activeProposal && ['archived', 'dismissed', 'approved', 'error'].includes(AG.activeProposal.status)) closeAgSidePane();
+      AG._lastInboxSig = '';
+      showToast(`已清空 ${r.deleted_count || 0} 条归档提案`);
+    } else {
+      const r = await api('/api/proposals/archive_all', { method: 'POST' });
+      if (AG.activeProposal && AG.activeProposal.status !== 'approved') closeAgSidePane();
+      AG._lastInboxSig = '';
+      showToast(`已归档 ${r.archived_count || 0} 条待审提案`);
+    }
+    await refreshAll();
+  } catch (e) { showToast(e.message, 4000); }
+}
+
+async function dismissProposal(pid) {
+  await archiveProposal(pid);
 }
 
 async function loadFactoryMemory() {
