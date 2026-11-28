@@ -420,16 +420,19 @@ async def push_fp_video(
     station_id: str = Form(""),
     sn: str = Form(""),
     note: str = Form(""),
+    feedback_type: str = Form("false_positive"),
     file: UploadFile = File(...),
 ):
-    """Receive a false-positive test video pushed back from an Edge station and link it to AI Tuning."""
+    """Receive an Edge false-positive / false-negative sample and create a linked FP Triage Session + Proposal immediately."""
     code = model_code.strip().upper()
+    fb_type = "false_negative" if feedback_type == "false_negative" else "false_positive"
     safe_name = f"FP_{code}_{int(time.time())}_{os.path.basename(file.filename)}"
     dst = os.path.join(db.STORAGE_DIR, "videos", safe_name)
     with open(dst, "wb") as f:
         shutil.copyfileobj(file.file, f)
 
-    note_txt = note.strip() or f"产线 {station_id} 误判反推 ({sn})"
+    default_note = f"产线 {station_id} {'漏检放行反推' if fb_type == 'false_negative' else '误报反推'} ({sn})"
+    note_txt = note.strip() or default_note
     conn = db.get_conn()
     conn.execute(
         "INSERT OR IGNORE INTO models (model_code, model_name, customer, description, created_at) VALUES (?,?,?,?,?)",
@@ -446,15 +449,36 @@ async def push_fp_video(
     conn.commit()
     conn.close()
 
-    # AI-Native Event-Driven Trigger: bounded single-worker queue + 10-min debounce per model!
-    queued = solution_router.enqueue_background_job(
-        f"fp:{code}",
-        agent_runner.generate_proactive_fp_proposal,
-        code, vid_id, rid, note_txt,
-        debounce_sec=600.0,
+    # Synchronously create the linked Session + Proposal shell so Edge gets exact proposal_id & session_id immediately!
+    shell = agent_runner.create_fp_triage_shell(
+        model_code=code,
+        fp_video_id=vid_id,
+        media_path=dst,
+        result_id=rid,
+        station_id=station_id,
+        sn=sn,
+        note=note_txt,
+        feedback_type=fb_type,
     )
+    queued = False
+    if shell:
+        queued = solution_router.enqueue_background_job(
+            f"fp:{code}:{shell['proposal_id']}",
+            agent_runner.run_fp_triage_for_proposal,
+            shell["proposal_id"],
+            debounce_sec=0.0,
+        )
 
-    return {"ok": True, "video_id": vid_id, "model_code": code, "result_id": rid, "auto_proposal_queued": queued}
+    return {
+        "ok": True,
+        "video_id": vid_id,
+        "model_code": code,
+        "result_id": rid,
+        "feedback_type": fb_type,
+        "proposal_id": shell["proposal_id"] if shell else None,
+        "session_id": shell["session_id"] if shell else "",
+        "auto_proposal_queued": queued,
+    }
 
 
 @app.post("/api/videos/upload")

@@ -1480,6 +1480,7 @@
                   <button class="btn btn-xs" onclick="overrideActiveProposalRoute()">切换路线</button>
                 </div>
               </div>
+              <div id="prop-fp-card" style="display:none;"></div>
               <div id="prop-loop-bar" style="display:none;"></div>
               <div id="prop-timeline-wrap" style="display:none;"></div>
               <div id="prop-guard-banner"></div>
@@ -3545,6 +3546,38 @@ async function openProposalArtifact(propOrId) {
     const hasBoxes = Array.isArray(p.annotations) && p.annotations.length > 0;
     const hasOnnxPack = !!(p.after_params && (p.after_params.onnx_protocol || p.after_params.mode === 'onnx'));
 
+    // Dedicated Edge False-Positive / False-Negative Triage Evidence Card
+    const fpCard = document.getElementById('prop-fp-card');
+    const fpMeta = p.fp_feedback || (p.route && p.route.fp_feedback) || null;
+    if (fpCard && (fpMeta || p.trigger_source === 'edge_fp_auto')) {
+      const isFn = fpMeta?.feedback_type === 'false_negative';
+      const snapUrl = fpMeta?.snapshot_url || (p.overview_rel ? `/api/files/${p.overview_rel}` : '');
+      const isOnnxModel = !!(fpMeta?.is_onnx || hasOnnxPack);
+      fpCard.style.display = 'block';
+      fpCard.innerHTML = `
+        <div style="border:1px solid ${isFn ? 'rgba(239,68,68,.42)' : 'rgba(245,158,11,.38)'};border-radius:9px;padding:10px;background:${isFn ? 'rgba(239,68,68,.07)' : 'rgba(245,158,11,.06)'};display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+            <span class="tag ${isFn ? 'tag-ng' : 'tag-warn'}">${isFn ? '漏检反推 · 现场应判 NG' : '误报反推 · 现场应判 PASS'}</span>
+            <span style="font-size:11px;color:var(--text-2);">${escHtml(fpMeta?.station_id || '产线工位')} · ${escHtml(fpMeta?.sn || p.model_code)} · ${escHtml(fpMeta?.pack_version || p.base_version || '')}</span>
+          </div>
+          <div style="display:flex;gap:10px;align-items:flex-start;">
+            ${snapUrl ? `<img src="${escHtml(snapUrl)}" style="width:88px;height:56px;object-fit:contain;background:#000;border-radius:5px;border:1px solid var(--border);cursor:zoom-in;flex-shrink:0;" onclick="openImgModal('反推现场抓拍', '${escHtml(snapUrl)}')" />` : ''}
+            <div style="flex:1;min-width:0;font-size:11.5px;color:var(--text-2);line-height:1.5;">
+              <div><b style="color:var(--text);">现场反馈：</b>${escHtml(fpMeta?.note || p.input_intent || '产线误判反推')}</div>
+              ${fpMeta?.defects?.length ? `<div style="color:#fca5a5;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escHtml(fpMeta.defects.join('；'))}">原检出：${escHtml(fpMeta.defects[0])}</div>` : ''}
+            </div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="btn btn-primary btn-xs" onclick="agSend('请调用工具查看反推提案 #${p.id}（result_id=${p.result_id || 0}，料号 ${escHtml(p.model_code)}）的现场抓拍图，用 Read 亲眼判别这是真不良还是算法误判，并给出最稳妥的处置建议。')">AI 视觉判真假</button>
+            <button class="btn btn-xs" onclick="document.getElementById('prop-tweak-section')?.scrollIntoView({behavior:'smooth'})">调阈值并复测</button>
+            ${(isOnnxModel || sc !== 'led_marquee') ? `<button class="btn btn-xs" onclick="openMaskFlowTraining(AG.activeProposal)">加入难例重训</button>` : ''}
+          </div>
+        </div>`;
+    } else if (fpCard) {
+      fpCard.style.display = 'none';
+      fpCard.innerHTML = '';
+    }
+
     // Guided 4-Step Autonomous Closed-Loop Ribbon (for non-LED visual proposals)
     const loopBar = document.getElementById('prop-loop-bar');
     if (loopBar && sc !== 'led_marquee' && p.status !== 'planning' && p.status !== 'needs_clarify') {
@@ -3590,8 +3623,9 @@ async function openProposalArtifact(propOrId) {
     }
 
     if (p.status === 'planning') {
-      document.getElementById('prop-guard-banner').innerHTML = `<div class="prop-guard-banner"><span class="spinner"></span><span>AI 正在执行场景路由、沙箱试建模与守护矩阵验收...</span></div>`;
-      propPollTimer = setTimeout(() => { if (AG.activeProposal && AG.activeProposal.id === p.id) openProposalArtifact(p.id); }, 2000);
+      document.getElementById('prop-guard-banner').innerHTML = `<div class="prop-guard-banner"><span class="spinner"></span><span>AI 正在执行归因诊断与三维防漏检守护矩阵回归...</span></div>`;
+      AG._pollingPlanningId = p.id;
+      propPollTimer = setTimeout(() => { if (AG.activeProposal && AG.activeProposal.id === p.id) openProposalArtifact(p.id); }, 1800);
     } else if (p.status === 'training_active' || mfActive) {
       document.getElementById('prop-guard-banner').innerHTML = `<div class="prop-guard-banner"><span class="spinner"></span><span>深度学习闭环运行中（${escHtml(mfJob?.stage_label || '处理中')}），完成后将自动拉回 ONNX 成包并验收</span></div>`;
       propPollTimer = setTimeout(() => { if (AG.activeProposal && AG.activeProposal.id === p.id) openProposalArtifact(p.id); }, 4000);
@@ -3600,6 +3634,14 @@ async function openProposalArtifact(propOrId) {
     } else if (p.status === 'need_training_data') {
       document.getElementById('prop-guard-banner').innerHTML = `<div class="prop-guard-banner prop-guard-warn"><span class="dot dot-red"></span><span>免训练规则无法保证此类微弱瑕疵稳定性，建议收集样本走 ONNX 深度学习</span></div>`;
     } else {
+      if (AG._pollingPlanningId === p.id) {
+        AG._pollingPlanningId = 0;
+        if (p.session_id && p.session_id === AG.curSessionId) {
+          api(`/api/agent/sessions/${p.session_id}`).then(det => {
+            if (det && AG.curSessionId === p.session_id) { AG.messages = det.messages || []; renderAgThread(); }
+          }).catch(() => {});
+        }
+      }
       document.getElementById('prop-guard-banner').innerHTML = p.guard_passed
         ? `<div class="prop-guard-banner prop-guard-ok"><span class="dot dot-green"></span><span>防漏检守护红线全部通过（稳健性 + 缺陷拦截红线全绿）</span></div>`
         : `<div class="prop-guard-banner prop-guard-warn"><span class="dot dot-red"></span><span>警告：防漏检红线未全部通过，请收紧阈值或调整画布框后重测！</span></div>`;
@@ -4402,6 +4444,13 @@ function renderActionChipsHtml(actions) {
   }
   if (normal.length) {
     html += `<div class="ag-actions">${normal.map(a => {
+      if (a.kind === 'send_prompt' && a.prompt) {
+        const enc = encodeURIComponent(a.prompt);
+        return `<button class="cl-action-pill" style="border-color:rgba(16,185,129,0.45);color:#6ee7b7;" onclick="agSend(decodeURIComponent('${enc}'))">${escHtml(a.label)}</button>`;
+      }
+      if (a.kind === 'retrain_fp' && a.proposal_id) {
+        return `<button class="cl-action-pill" style="border-color:rgba(245,158,11,0.45);color:#fcd34d;" onclick="openProposalArtifact(${a.proposal_id}).then(()=>openMaskFlowTraining(AG.activeProposal))">${escHtml(a.label)}</button>`;
+      }
       if (a.kind === 'open_proposal' && a.proposal_id) {
         return `<button class="cl-action-pill" style="border-color:rgba(59,130,246,0.45);color:#93c5fd;" onclick="openProposalArtifact(${a.proposal_id})">${escHtml(a.label)} →</button>`;
       }

@@ -523,9 +523,13 @@ function buildDetectDOM() {
       </div>
 
       <div class="fp-bar" id="fp-bar-${sid}">
-        <input id="fp-note-${sid}" placeholder="误判说明（可选）" />
-        <button class="btn" id="fp-btn-${sid}" onclick="pushFpVideo('${sid}')">误判视频反推</button>
-        <a class="btn btn-link" id="fp-link-${sid}" target="_blank" style="display:none;color:#93c5fd;">去中枢 AI 调优 ↗</a>
+        <select id="fp-type-${sid}" style="width:auto;min-width:142px;flex:0 0 auto;height:30px;padding:3px 7px;font-size:11.5px;">
+          <option value="false_positive">误报 NG (实际良品)</option>
+          <option value="false_negative">漏检 PASS (实际不良)</option>
+        </select>
+        <input id="fp-note-${sid}" placeholder="说明误判/漏检位置（如：右板蜂鸣器漏装）" style="height:30px;font-size:11.5px;" />
+        <button class="btn btn-xs" id="fp-btn-${sid}" onclick="pushFpVideo('${sid}')">反推中枢复核</button>
+        <a class="btn btn-xs btn-primary" id="fp-link-${sid}" target="_blank" style="display:none;">打开中枢复核 ↗</a>
       </div>
       <div class="ng-strip" id="ng-strip-${sid}"></div>
 
@@ -1097,10 +1101,22 @@ function onWsMsg(sid, d) {
         </div>
       `).join('');
     }
-    if (!ok && d.can_push_fp) {
-      document.getElementById(`fp-bar-${sid}`).style.display = 'flex';
+    if (d.can_push_fp) {
+      const bar = document.getElementById(`fp-bar-${sid}`);
+      const typeSel = document.getElementById(`fp-type-${sid}`);
+      const noteEl = document.getElementById(`fp-note-${sid}`);
+      const btnEl = document.getElementById(`fp-btn-${sid}`);
+      const linkEl = document.getElementById(`fp-link-${sid}`);
+      if (bar) {
+        bar.style.display = 'flex';
+        bar.style.borderColor = ok ? 'rgba(245,158,11,.30)' : 'rgba(239,68,68,.28)';
+        bar.style.background = ok ? 'rgba(245,158,11,.05)' : 'rgba(239,68,68,.06)';
+      }
+      if (typeSel) typeSel.value = ok ? 'false_negative' : 'false_positive';
+      if (btnEl) { btnEl.disabled = false; btnEl.textContent = ok ? '反馈漏检反推' : '反馈误报反推'; }
+      if (linkEl) linkEl.style.display = 'none';
       const firstReason = (d.defects && d.defects.length) ? `Step ${d.defects[0].step}: ${d.defects[0].reason}` : '';
-      document.getElementById(`fp-note-${sid}`).value = firstReason ? `误报: ${firstReason}` : '';
+      if (noteEl) noteEl.value = ok ? '' : (firstReason ? `误报: ${firstReason}` : '');
     }
     logLine(sid, `<span class="ev-sys">[DONE] ${d.overall} (NG=${d.ng_count}, ECC=${d.ecc})</span>`);
     pollStatus();
@@ -1108,23 +1124,32 @@ function onWsMsg(sid, d) {
   }
 }
 
-async function pushFpVideo(sid, localId='', btnEl=null) {
+async function pushFpVideo(sid, localId='', btnEl=null, forcedType='') {
   const btn = btnEl || document.getElementById(`fp-btn-${sid}`);
   const link = btnEl ? null : document.getElementById(`fp-link-${sid}`);
-  const note = btnEl ? '本机记录误判反推' : document.getElementById(`fp-note-${sid}`).value.trim();
-  btn.disabled = true; btn.textContent = '反推中';
+  const typeSel = document.getElementById(`fp-type-${sid}`);
+  const feedbackType = forcedType || (typeSel ? typeSel.value : 'false_positive');
+  const note = btnEl
+    ? (feedbackType === 'false_negative' ? '本机记录反馈漏检 PASS' : '本机记录反馈误报 NG')
+    : document.getElementById(`fp-note-${sid}`).value.trim();
+  const prevLabel = btn.textContent;
+  btn.disabled = true; btn.textContent = '提交中...';
   try {
     const r = await (await fetch('/api/push_fp_video', {
       method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ station_id: sid, note, local_id: localId })
+      body: JSON.stringify({ station_id: sid, note, local_id: localId, feedback_type: feedbackType })
     })).json();
     if (!r.ok) throw new Error(r.detail || '反推失败');
-    btn.textContent = '已反推';
-    if (link) { link.href = r.hub_workbench_url; link.style.display = 'inline-flex'; }
-    toast(`${sid} 误判视频已反推至中枢`);
+    btn.textContent = r.proposal_id ? `已生成 #${r.proposal_id}` : '已反推';
+    if (link) {
+      link.href = r.hub_workbench_url;
+      link.textContent = r.proposal_id ? `打开中枢复核 #${r.proposal_id} ↗` : '打开中枢复核 ↗';
+      link.style.display = 'inline-flex';
+    }
+    toast(`${sid} 已提交至中枢复核${r.proposal_id ? `（提案 #${r.proposal_id}）` : ''}`);
     loadLocalRecords();
   } catch (e) {
-    btn.disabled = false; btn.textContent = '误判视频反推';
+    btn.disabled = false; btn.textContent = prevLabel || '反推中枢复核';
     toast(e.message);
   }
 }
@@ -1164,7 +1189,11 @@ async function loadLocalRecords() {
       <td style="white-space:nowrap;"><span class="tag ${r.hub_reported?'tag-pass':''}">${r.hub_reported?'已上报':'离线缓存'}</span></td>
       <td style="white-space:nowrap;">
         <button class="btn btn-xs" onclick="openEdgeLightbox('${r.sn} · ${r.model_code}', '${r.overview_url}')">看图</button>
-        ${r.overall==='NG' && r.can_push_fp ? `<button class="btn btn-xs" ${r.fp_pushed?'disabled':''} onclick="pushFpVideo('${r.station_id}', '${r.local_id}', this)">${r.fp_pushed?'已反推':'反推中枢'}</button>` : ''}
+        ${r.can_push_fp ? (
+          r.fp_pushed && r.fp_hub_url
+            ? `<a class="btn btn-xs btn-primary" href="${r.fp_hub_url}" target="_blank">复核 ${r.fp_proposal_id ? '#' + r.fp_proposal_id : ''} ↗</a>`
+            : `<button class="btn btn-xs" ${r.fp_pushed?'disabled':''} onclick="pushFpVideo('${r.station_id}', '${r.local_id}', this, '${r.overall==='PASS'?'false_negative':'false_positive'}')">${r.fp_pushed?'已反推':(r.overall==='PASS'?'反馈漏检':'反馈误报')}</button>`
+        ) : ''}
       </td>
     </tr>
   `).join('') : '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:20px;">暂无符合条件的记录</td></tr>';

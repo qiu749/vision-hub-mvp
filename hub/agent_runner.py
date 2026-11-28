@@ -1167,6 +1167,7 @@ def _row_to_proposal(r) -> dict:
     d["after_params"] = json.loads(d.pop("after_params_json") or "{}")
     d["matrix"] = json.loads(d.pop("matrix_json") or "[]")
     d["route"] = json.loads(d.pop("route_json", "{}") or "{}")
+    d["fp_feedback"] = d["route"].get("fp_feedback") if isinstance(d["route"], dict) else None
     d["annotations"] = json.loads(d.pop("annotations_json", "[]") or "[]")
     d["clarify_options"] = json.loads(d.pop("clarify_options_json", "[]") or "[]")
     d["timeline"] = json.loads(d.pop("timeline_json", "[]") or "[]")
@@ -1573,10 +1574,20 @@ def approve_proposal(proposal_id: int, push_station_id: str = "STATION-01", save
     return {"ok": True, "published": res, "proposal": get_proposal(proposal_id), "memory": mem_entry}
 
 
-def generate_proactive_fp_proposal(model_code: str, fp_video_id: int, result_id: int | None = None, note: str = "") -> dict | None:
+def create_fp_triage_shell(
+    model_code: str,
+    fp_video_id: int,
+    media_path: str,
+    result_id: int | None = None,
+    station_id: str = "",
+    sn: str = "",
+    note: str = "",
+    feedback_type: str = "false_positive",
+) -> dict | None:
     """
-    Event-driven AI-Native background worker triggered automatically when Edge pushes a false-positive sample.
-    Supports ALL scene types (led_marquee, terminal_wiring, surface_defect).
+    Create a linked Agent Session + planning Proposal synchronously (<100ms) when Edge pushes
+    a false-positive (误报NG) or false-negative (漏检PASS) sample, so Edge can jump straight
+    to the exact Hub review workspace without orphan proposals or silent debounce drops.
     """
     conn = db.get_conn()
     pack = conn.execute(
@@ -1588,51 +1599,304 @@ def generate_proactive_fp_proposal(model_code: str, fp_video_id: int, result_id:
     if not pack:
         return None
 
+    fb_type = "false_negative" if feedback_type == "false_negative" else "false_positive"
+    fb_label = "漏检 PASS (应判 NG)" if fb_type == "false_negative" else "误报 NG (应判 PASS)"
+    scene_type = pack["scene_type"] or "led_marquee"
+    snap_rel = (res_row["image_rel"] or "") if res_row else ""
+    orig_verdict = (res_row["overall"] or ("PASS" if fb_type == "false_negative" else "NG")) if res_row else ("PASS" if fb_type == "false_negative" else "NG")
+    orig_defects = json.loads(res_row["defects_json"] or "[]") if res_row else []
+    ng_cards = json.loads(res_row["ng_cards_json"] or "[]") if res_row else []
+    first_card_rel = ng_cards[0].get("image_rel", "") if ng_cards else ""
+
+    from hub import quality_agent
+    sess = quality_agent.create_session(
+        title=f"[反推] {model_code} · {'漏检复核' if fb_type == 'false_negative' else '误报复核'}",
+        kernel="claude_code",
+    )
+    quality_agent._save_message(
+        session_id=sess["id"],
+        role="user",
+        content=(
+            f"产线 **{station_id or '工位'}** 反推样本复核（**{fb_label}**）："
+            f"料号 `{model_code} {pack['version']}`，SN `{sn or '-'}`。"
+            + (f"现场说明：{note}" if note else "")
+        ),
+    )
+
+    fp_meta = {
+        "feedback_type": fb_type,
+        "feedback_label": fb_label,
+        "station_id": station_id or (res_row["station_id"] if res_row else ""),
+        "sn": sn or (res_row["sn"] if res_row else ""),
+        "note": note,
+        "orig_verdict": orig_verdict,
+        "expected_verdict": "NG" if fb_type == "false_negative" else "PASS",
+        "pack_version": pack["version"],
+        "snapshot_url": f"/api/files/{first_card_rel or snap_rel}" if (first_card_rel or snap_rel) else "",
+        "overview_url": f"/api/files/{snap_rel}" if snap_rel else "",
+        "defects": [f"Step {d.get('step')}: {d.get('reason')}" for d in orig_defects[:4]],
+    }
+    now = db.now_str()
+    init_tl = [{
+        "key": "fp_recv",
+        "label": f"接收产线反推 ({'漏检' if fb_type == 'false_negative' else '误报'})",
+        "status": "done",
+        "detail": f"{fp_meta['station_id'] or '工位'} · {fp_meta['sn'] or '-'} · {pack['version']}",
+    }, {
+        "key": "fp_diag",
+        "label": "自动诊断与三维防漏检守护回归",
+        "status": "running",
+        "detail": "正在按算法类型生成针对性修正方案...",
+    }]
+    title = f"{model_code} {'漏检复核' if fb_type == 'false_negative' else '误报复核'}方案"
+    conn = db.get_conn()
+    cur = conn.execute(
+        """INSERT INTO ai_proposals
+           (model_code, base_pack_id, base_version, scene_type, proposal_kind, trigger_source,
+            title, diagnosis, input_intent, media_path, plugin_code, route_json, timeline_json,
+            overview_rel, fp_video_id, result_id, session_id, status, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            model_code,
+            pack["id"],
+            pack["version"],
+            scene_type,
+            "tune",
+            "edge_fp_auto",
+            title,
+            "正在按现场反馈执行诊断与守护矩阵回归...",
+            note or fb_label,
+            media_path,
+            "",
+            json.dumps({"fp_feedback": fp_meta}, ensure_ascii=False),
+            json.dumps(init_tl, ensure_ascii=False),
+            first_card_rel or snap_rel,
+            fp_video_id,
+            result_id,
+            sess["id"],
+            "planning",
+            now,
+            now,
+        ),
+    )
+    pid = cur.lastrowid
+    conn.commit()
+    conn.close()
+    return {"proposal_id": pid, "session_id": sess["id"], "model_code": model_code, "fp_feedback": fp_meta}
+
+
+def run_fp_triage_for_proposal(proposal_id: int) -> dict | None:
+    """
+    Execute smart scene- & ONNX-aware diagnosis + 3-way guard regression for an Edge FP/FN pushback
+    proposal, then post a crystal-clear visual triage summary with 1-click actions to its linked session.
+    """
+    prop = get_proposal(proposal_id)
+    if not prop:
+        return None
+    conn = db.get_conn()
+    pack = conn.execute("SELECT * FROM packs WHERE id=?", (prop["base_pack_id"],)).fetchone()
+    res_row = conn.execute("SELECT * FROM results WHERE id=?", (prop["result_id"],)).fetchone() if prop.get("result_id") else None
+    conn.close()
+    if not pack:
+        return None
+
     loaded = pm.load_algorithm_pack_zip(pack["zip_path"])
     scene_type = loaded["manifest"].get("scene_type", "led_marquee")
     p = dict(loaded["params"])
+    is_onnx = (scene_type == "surface_defect" and (p.get("mode") == "onnx" or bool(p.get("onnx_protocol"))))
+    fp_meta = dict((prop.get("route") or {}).get("fp_feedback") or {})
+    fb_type = fp_meta.get("feedback_type", "false_positive")
+    note = fp_meta.get("note") or prop.get("input_intent") or ""
     fb = (note or "").lower()
     if res_row:
         fb += " " + (res_row["defects_json"] or "").lower()
 
     overrides = {}
     reasons = []
-    if scene_type == "terminal_wiring":
-        if any(k in fb for k in ("颜色", "色差", "偏色", "光照")):
+    retrain_recommended = False
+    if is_onnx:
+        cur_conf = float(p.get("conf_thresh", 0.35))
+        if fb_type == "false_negative":
+            new_conf = max(0.18, round(cur_conf - 0.10, 2))
+            overrides["conf_thresh"] = new_conf
+            reasons.append(f"漏检灵敏度提升：ONNX 置信度阈值 {cur_conf} -> {new_conf}")
+            retrain_recommended = True
+        else:
+            new_conf = min(0.80, round(cur_conf + 0.08, 2))
+            overrides["conf_thresh"] = new_conf
+            reasons.append(f"过杀抑制：ONNX 置信度阈值 {cur_conf} -> {new_conf}")
+            if any(k in fb for k in ("槽位", "错插", "漏装", "蜂鸣器", "接插件")):
+                retrain_recommended = True
+    elif scene_type == "terminal_wiring":
+        if fb_type == "false_negative":
+            overrides["presence_diff_thresh"] = max(14, int(p.get("presence_diff_thresh", 28)) - 6)
+            overrides["color_delta_thresh"] = max(14, int(p.get("color_delta_thresh", 26)) - 5)
+            reasons.append("收紧端子存在差分与线色容差防止漏检")
+        elif any(k in fb for k in ("颜色", "色差", "偏色", "光照")):
             overrides["color_delta_thresh"] = min(45, int(p.get("color_delta_thresh", 26)) + 6)
             reasons.append("适度放宽线色 Lab 色差容差")
         else:
             overrides["presence_diff_thresh"] = min(65, int(p.get("presence_diff_thresh", 28)) + 8)
             reasons.append("适度提高端子槽位抗反光容差")
     elif scene_type == "surface_defect":
-        overrides["diff_thresh"] = min(75, int(p.get("diff_thresh", 34)) + 8)
-        overrides["min_defect_area"] = min(260, int(p.get("min_defect_area", 65)) + 25)
-        reasons.append("适度放宽表面差分与噪点面积阈值")
+        if fb_type == "false_negative":
+            overrides["diff_thresh"] = max(16, int(p.get("diff_thresh", 34)) - 8)
+            overrides["min_defect_area"] = max(25, int(p.get("min_defect_area", 65)) - 20)
+            reasons.append("收紧表面差分与最小瑕疵面积防止漏检")
+        else:
+            overrides["diff_thresh"] = min(75, int(p.get("diff_thresh", 34)) + 8)
+            overrides["min_defect_area"] = min(260, int(p.get("min_defect_area", 65)) + 25)
+            reasons.append("适度放宽表面差分与噪点面积阈值")
     else:
-        if any(k in fb for k in ("颜色", "色偏", "白光", "单色")):
-            overrides["disable_color_check"] = True
-            overrides["hue_diff_thresh"] = 45
-            reasons.append("关闭单色色相误报")
-        if any(k in fb for k in ("串亮", "漏光", "反光", "贴膜")):
-            overrides["extra_px_thresh"] = max(int(p.get("extra_px_thresh", 30)) + 16, 48)
-            overrides["lit_thresh"] = min(int(p.get("lit_thresh", 42)) + 6, 98)
-            reasons.append("提高抗反光与串亮容差")
-        if any(k in fb for k in ("缺灯", "边缘", "对齐", "图形", "偏移")) or not overrides:
-            overrides["edge_dilate_px"] = min(int(p.get("edge_dilate_px", 7)) + 2, 12)
-            overrides["miss_px_thresh"] = max(int(p.get("miss_px_thresh", 22)) + 12, 34)
-            overrides["miss_ratio_thresh"] = round(min(float(p.get("miss_ratio_thresh", 0.12)) + 0.04, 0.22), 3)
-            reasons.append("适度放宽边缘对齐像素容差")
+        if fb_type == "false_negative":
+            overrides["miss_px_thresh"] = max(12, int(p.get("miss_px_thresh", 22)) - 6)
+            overrides["extra_px_thresh"] = max(14, int(p.get("extra_px_thresh", 30)) - 8)
+            reasons.append("收紧死灯与串亮像素阈值防止漏检")
+        else:
+            if any(k in fb for k in ("颜色", "色偏", "白光", "单色")):
+                overrides["disable_color_check"] = True
+                overrides["hue_diff_thresh"] = 45
+                reasons.append("关闭单色色相误报")
+            if any(k in fb for k in ("串亮", "漏光", "反光", "贴膜")):
+                overrides["extra_px_thresh"] = max(int(p.get("extra_px_thresh", 30)) + 16, 48)
+                overrides["lit_thresh"] = min(int(p.get("lit_thresh", 42)) + 6, 98)
+                reasons.append("提高抗反光与串亮容差")
+            if any(k in fb for k in ("缺灯", "边缘", "对齐", "图形", "偏移")) or not overrides:
+                overrides["edge_dilate_px"] = min(int(p.get("edge_dilate_px", 7)) + 2, 12)
+                overrides["miss_px_thresh"] = max(int(p.get("miss_px_thresh", 22)) + 12, 34)
+                overrides["miss_ratio_thresh"] = round(min(float(p.get("miss_ratio_thresh", 0.12)) + 0.04, 0.22), 3)
+                reasons.append("适度放宽边缘对齐像素容差")
 
-    title = f"{model_code} 产线反推误判自动诊断方案"
-    diagnosis = f"收到产线反推样本（{note or '现场误报反馈'}），系统自动执行三维守护回归：{' + '.join(reasons)}。"
-    plugin_code = build_plugin_from_overrides(model_code, overrides, notes=diagnosis, scene_type=scene_type)
-    return save_proposal(
-        model_code=model_code,
-        base_pack_id=pack["id"],
-        plugin_code=plugin_code,
-        title=title,
-        diagnosis=diagnosis,
-        trigger_source="edge_fp_auto",
-        fp_video_id=fp_video_id,
-        result_id=result_id,
+    fp_meta["is_onnx"] = is_onnx
+    fp_meta["retrain_recommended"] = retrain_recommended
+    diagnosis = (
+        f"收到产线{'漏检' if fb_type == 'false_negative' else '误报'}反推（{note or '现场复核反馈'}）。"
+        f"建议调整：{'；'.join(reasons)}。"
+        + (" 该料号为深度学习 ONNX 模型，若调阈值后仍未根治，建议直接将该样本作为难例补标并重训。" if is_onnx else "")
     )
+    plugin_code = build_plugin_from_overrides(prop["model_code"], overrides, notes=diagnosis, scene_type=scene_type)
+    mr = run_guard_regression_matrix(prop["base_pack_id"], plugin_code, fp_video_id=prop.get("fp_video_id"))
+    if not mr.get("ok"):
+        conn = db.get_conn()
+        conn.execute("UPDATE ai_proposals SET status='error', diagnosis=?, updated_at=? WHERE id=?", (mr.get("error", "守护回归失败"), db.now_str(), proposal_id))
+        conn.commit()
+        conn.close()
+        return get_proposal(proposal_id)
+
+    ok_cnt = sum(1 for c in mr["matrix"] if c.get("passed"))
+    tl = [
+        {
+            "key": "fp_recv",
+            "label": f"接收产线反推 ({'漏检' if fb_type == 'false_negative' else '误报'})",
+            "status": "done",
+            "detail": f"{fp_meta.get('station_id') or '工位'} · {fp_meta.get('sn') or '-'} · {pack['version']}",
+        },
+        {
+            "key": "fp_diag",
+            "label": "智能归因与守护矩阵回归",
+            "status": "done" if mr["guard_passed"] else "error",
+            "detail": f"{ok_cnt}/{len(mr['matrix'])} 通过（{'红线全绿' if mr['guard_passed'] else '存在红线未过项'}）",
+        },
+    ]
+    conn = db.get_conn()
+    conn.execute(
+        """UPDATE ai_proposals
+           SET diagnosis=?, plugin_code=?, param_diffs_json=?, after_params_json=?,
+               matrix_json=?, guard_passed=?, overview_rel=?, route_json=?, timeline_json=?,
+               status='pending', updated_at=?
+           WHERE id=?""",
+        (
+            diagnosis,
+            plugin_code,
+            json.dumps(mr["param_diffs"], ensure_ascii=False),
+            json.dumps(mr["after_params"], ensure_ascii=False),
+            json.dumps(mr["matrix"], ensure_ascii=False),
+            1 if mr["guard_passed"] else 0,
+            mr.get("overview_rel") or prop.get("overview_rel") or "",
+            json.dumps({"fp_feedback": fp_meta}, ensure_ascii=False),
+            json.dumps(tl, ensure_ascii=False),
+            db.now_str(),
+            proposal_id,
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    updated = get_proposal(proposal_id)
+    sid = prop.get("session_id") or ""
+    if sid and updated:
+        from hub import quality_agent
+        snap_url = fp_meta.get("snapshot_url") or (f"/api/files/{updated['overview_rel']}" if updated.get("overview_rel") else "")
+        md_lines = [
+            f"### 产线反推复核单 #{proposal_id} · `{prop['model_code']} {pack['version']}`\n",
+            f"- **反推类型**：**{fp_meta.get('feedback_label', '误判反馈')}**（原判定 `{fp_meta.get('orig_verdict', '-')}` -> 现场认为应为 `{fp_meta.get('expected_verdict', '-')}`）",
+            f"- **工位 / SN**：`{fp_meta.get('station_id') or '-'}` · `{fp_meta.get('sn') or '-'}`",
+            f"- **现场备注**：{note or '未填写'}",
+            f"- **自动预检方案**：{'；'.join(reasons)}",
+            f"- **守护回归结果**：**{ok_cnt}/{len(mr['matrix'])} 通过**（{'防漏检红线全绿，可直接审阅发布' if mr['guard_passed'] else '防漏检红线未全过，请勿盲目放宽，建议先看图或补标重训'}）",
+        ]
+        if snap_url:
+            gal = [{"url": snap_url, "caption": f"反推现场抓拍 · {fp_meta.get('sn') or prop['model_code']}"}]
+            md_lines.append("\n```gallery\n" + json.dumps(gal, ensure_ascii=False) + "\n```")
+        md_lines.append("\n**请选择下一步处置方式**（也可直接在下方输入你的判断）：")
+        if is_onnx:
+            md_lines.append("1. **先让 AI 看图核查**：确认画面到底是真缺件/错插，还是模型误检/漏检；")
+            md_lines.append("2. **直接发布阈值微调**：若右侧守护矩阵全绿且属于边界置信度抖动，可点右侧「批准发布」；")
+            md_lines.append("3. **作为难例加入训练集重训**：若是新姿态/漏检新缺陷，点击下方「加入难例重训」把该帧直接送入深度闭环。")
+        else:
+            md_lines.append("1. **先让 AI 看图核查**：避免把真不良当误判放宽阈值；")
+            md_lines.append("2. **核对右侧对比图与参数 Diff**：确认无误点击「批准发布」即可灰度下发工位。")
+
+        actions = [
+            {
+                "label": "让 AI 视觉判真假缺陷",
+                "kind": "send_prompt",
+                "prompt": f"请调用工具查看当前反推提案 #{proposal_id}（result_id={prop.get('result_id') or 0}，料号 {prop['model_code']}）的现场抓拍图，用 Read 亲眼判断这是真缺陷还是算法误判，并告诉我应该调阈值还是补标重训。",
+            },
+            {
+                "label": f"打开右侧复核面板 #{proposal_id}",
+                "kind": "open_proposal",
+                "proposal_id": proposal_id,
+            },
+        ]
+        if is_onnx or scene_type in ("surface_defect", "terminal_wiring"):
+            actions.append({
+                "label": "加入难例并重训模型",
+                "kind": "retrain_fp",
+                "proposal_id": proposal_id,
+            })
+
+        quality_agent._save_message(
+            session_id=sid,
+            role="assistant",
+            content="\n".join(md_lines),
+            actions=actions,
+            meta={"kernel_label": "FP Triage", "proposal_id": proposal_id},
+        )
+    return updated
+
+
+def generate_proactive_fp_proposal(
+    model_code: str,
+    fp_video_id: int,
+    result_id: int | None = None,
+    note: str = "",
+    media_path: str = "",
+    station_id: str = "",
+    sn: str = "",
+    feedback_type: str = "false_positive",
+) -> dict | None:
+    """Backward-compatible helper that creates shell + runs smart FP triage synchronously."""
+    shell = create_fp_triage_shell(
+        model_code=model_code,
+        fp_video_id=fp_video_id,
+        media_path=media_path,
+        result_id=result_id,
+        station_id=station_id,
+        sn=sn,
+        note=note,
+        feedback_type=feedback_type,
+    )
+    if not shell:
+        return None
+    return run_fp_triage_for_proposal(shell["proposal_id"])

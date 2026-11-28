@@ -613,6 +613,7 @@ class PushFpReq(BaseModel):
     station_id: str = "STATION-01"
     note: str = ""
     local_id: str = ""
+    feedback_type: str = "false_positive"
 
 
 @app.get("/api/local_records")
@@ -993,6 +994,7 @@ def push_fp_video_to_hub(req: PushFpReq):
     if not vpath or not os.path.isfile(vpath):
         raise HTTPException(400, "找不到本次检测对应的视频文件")
 
+    fb_type = "false_negative" if req.feedback_type == "false_negative" else "false_positive"
     try:
         with open(vpath, "rb") as f:
             resp = requests.post(
@@ -1002,7 +1004,8 @@ def push_fp_video_to_hub(req: PushFpReq):
                     "result_id": str(info.get("result_id") or ""),
                     "station_id": info.get("station_id") or st.station_id,
                     "sn": info.get("sn", ""),
-                    "note": req.note.strip() or f"产线 {st.station_id} 误判视频反推 ({info.get('sn','')})",
+                    "feedback_type": fb_type,
+                    "note": req.note.strip() or f"产线 {st.station_id} {'漏检放行反推' if fb_type == 'false_negative' else '误报反推'} ({info.get('sn','')})",
                 },
                 files={"file": (os.path.basename(vpath), f, "application/octet-stream")},
                 timeout=30,
@@ -1010,19 +1013,29 @@ def push_fp_video_to_hub(req: PushFpReq):
         if not resp.ok:
             raise HTTPException(resp.status_code, f"中枢接收失败: {resp.text}")
         data = resp.json()
+        pid = data.get("proposal_id")
+        sid_hub = data.get("session_id") or ""
+        hub_url = (
+            f"http://localhost:8088/?view=analytics&session_id={quote(sid_hub)}&proposal_id={pid}"
+            if pid else (
+                f"http://localhost:8088/?view=workbench"
+                f"&model={quote(info['model_code'])}"
+                f"&result_id={info.get('result_id') or ''}"
+                f"&fp_video_id={data.get('video_id') or ''}"
+            )
+        )
         with RECORDS_LOCK:
             for r in LOCAL_RECORDS:
                 if (req.local_id and r["local_id"] == req.local_id) or (info.get("sn") and r["sn"] == info.get("sn")):
                     r["fp_pushed"] = True
-        hub_url = (
-            f"http://localhost:8088/?view=workbench"
-            f"&model={quote(info['model_code'])}"
-            f"&result_id={info.get('result_id') or ''}"
-            f"&fp_video_id={data.get('video_id') or ''}"
-        )
+                    r["fp_proposal_id"] = pid
+                    r["fp_hub_url"] = hub_url
         return {
             "ok": True,
             "video_id": data.get("video_id"),
+            "proposal_id": pid,
+            "session_id": sid_hub,
+            "feedback_type": fb_type,
             "model_code": info["model_code"],
             "result_id": info.get("result_id"),
             "hub_workbench_url": hub_url,
