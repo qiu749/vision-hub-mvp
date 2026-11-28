@@ -68,9 +68,21 @@ function _mfPromptChipsHtml(job) {
   const prompts = job.prompts || {};
   const entries = Object.entries(prompts);
   if (!entries.length) return '';
-  return `<div style="display:flex;flex-wrap:wrap;gap:5px;">
-    ${entries.map(([cn, en]) => `<span style="font-size:11px;padding:2px 7px;border-radius:5px;background:rgba(255,255,255,.04);border:1px solid var(--border);color:var(--text-2);"><b style="color:var(--text);font-weight:500;">${escHtml(cn)}</b> -> ${escHtml(en)}</span>`).join('')}
-  </div>`;
+  const renderChip = ([cn, en]) =>
+    `<span style="font-size:11px;padding:2px 7px;border-radius:5px;background:rgba(255,255,255,.04);border:1px solid var(--border);color:var(--text-2);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escHtml(cn)} -> ${escHtml(en)}"><b style="color:var(--text);font-weight:500;">${escHtml(cn)}</b> · ${escHtml(en)}</span>`;
+  if (entries.length <= 3) {
+    return `<div style="display:flex;flex-wrap:wrap;gap:5px;">${entries.map(renderChip).join('')}</div>`;
+  }
+  const head = entries.slice(0, 3).map(renderChip).join('');
+  const rest = entries.slice(3).map(renderChip).join('');
+  return `
+    <div style="display:flex;flex-direction:column;gap:5px;">
+      <div style="display:flex;flex-wrap:wrap;gap:5px;">${head}</div>
+      <details>
+        <summary style="cursor:pointer;font-size:11px;color:var(--muted);">展开其余 ${entries.length - 3} 个类别映射</summary>
+        <div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:5px;">${rest}</div>
+      </details>
+    </div>`;
 }
 
 function _mfReviewUrl(job) {

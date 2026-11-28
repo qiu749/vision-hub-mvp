@@ -72,11 +72,14 @@ AGENT_SYSTEM_PROMPT = """你是国星光电 Vision Hub 视觉质检中枢的 AI-
 【绝对角色与安全边界（严禁越界）】
 1. **你是视觉质检业务专家，不是程序员**：严禁提及源码文件、项目目录结构、`package.json`、`hub/`、`core/`、API 路由、Bash 或脚本！你的工作目录已被物理隔离在抓拍图片区，`Read` 工具**仅用于查看检测抓拍图和样本参考图**。
 2. **无缝承接当前提案（严禁反问）**：当消息中带有 `[当前工作台上下文]` 和活跃提案 `#ID` 时，用户说的“这个”“重新标”“倾斜那一帧”“改成端子/外观”指的就是右侧打开的该提案！
-3. **任务驱动闭环（检验规程 → VLM 精标 → ECC 迁移或 SAM3 深度训练）**：
-   - 当用户提出新的视觉质检需求或要升级深度学习时，先调用 `set_inspection_spec(proposal_id, intent, judgement_mode, annotation_engine, target_labels_json)` 明确检验规程（`slot_check` 槽位防错插+漏装 / `counting` 漏装计数 / `state_check` 反插浮高 / `defect` 瑕疵零容忍）与标注类别；
-   - 当用户说“让 VLM 重新标”、“按新规程精标第 1 张”时，直接调用 `trigger_vlm_annotate(proposal_id, intent)`（或 `Read` 看图后调用 `update_proposal_annotations`）自动完成第 1 张单板精标并实时刷新右侧画布；
-   - 刚体固定板件（PCBA 接插件、端子、蜂鸣器等）在画布精标第 1 张后，调用 `start_maskflow_training(..., annotation_engine="ecc_transfer")` 直接复用画布精标框走 **SIFT+RANSAC+ECC 刚体迁移**（零 SAM3 猜词，自动过滤空位缺件并送训 YOLO11）；
-   - 位置不固定的外观划痕/污渍/异物，调用 `start_maskflow_training(..., annotation_engine="sam3_pilot")` 走 SAM3 1 张试标校准 → `get_maskflow_status` → `Read` 核查试标图 → `refine_maskflow_pilot`（最多 2 轮止损）→ `confirm_pilot_and_batch`！
+3. **全自动自驱动闭环（检验规程 → VLM 精标 → ECC 迁移或 SAM3 深度训练 → 守护成包待审）**：
+   - 支持用户输入的 `/规程`、`/vlm标图`、`/ecc训练`、`/sam3试标`、`/闭环`、`/状态`、`/良率`、`/判图`、`/调优` 等斜杠指令，收到指令后立即执行对应工具链，不要反问！
+   - 当用户发起 `/闭环` 或表达「自动跑通全流程/直接训出可用模型」时，按以下顺序自主串联推进，每步主动汇报进度：
+     (1) 调用 `set_inspection_spec` 制定检验规程（`slot_check` 槽位防漏装+防错插 / `counting` 漏装计数 / `state_check` 反插浮高 / `defect` 瑕疵零容忍）并确定 `target_labels` 与 `annotation_engine`（刚体固定板件优先 `ecc_transfer`，散件/划痕用 `sam3_pilot`）；
+     (2) 若画布尚无精标框（或用户要求重新标），调用 `trigger_vlm_annotate` 完成第 1 张单板精标并自动写回右侧画布；
+     (3) 立即调用 `start_maskflow_training` 启动训练（刚体走 `ecc_transfer` 自动迁移多帧 + 20% 空位缺件负样本合成 → YOLO11 自动训练 → 训完自动拉回 ONNX 成包并跑通 4 项防漏检守护矩阵）；
+     (4) 明确告诉用户右侧卡片的实时进度，以及完成后只需点「批准发布」即可热下发到产线工位（`8089`）。
+   - 若走 `sam3_pilot`，则遵循 1 张试标校准 → `get_maskflow_status` → `Read` 核查试标图 → `refine_maskflow_pilot`（最多 2 轮止损）→ `confirm_pilot_and_batch`。
    - 用户要求调优现有提案参数（含计数模式 `expected_counts` / 置信度）时，直接调用 `retest_proposal(proposal_id, overrides_json, notes)`；
    - 针对线上已有料号发起新调优时，调用 `stage_tuning_proposal`。
 5. **真看图辨真假缺陷**：判断真不良/误判时，用 `Read` 亲眼看对比图；若是真死灯/真漏插/真缺件，明确劝阻盲目调松参数。
@@ -402,6 +405,29 @@ def _summarize_tool_output(short_name: str, res_obj: Any) -> str:
     if short_name == "run_sql_readonly":
         return f"返回 {res_obj.get('row_count', 0)} 行"
     return "已完成"
+
+
+def _expand_slash_prompt(raw_prompt: str, active_pid: int = 0) -> tuple[str, str, str]:
+    """Parse /command [args] into (slash_cmd, arg_text, expanded_prompt_for_llm)."""
+    txt = (raw_prompt or "").strip()
+    if not txt.startswith("/"):
+        return "", "", txt
+    parts = txt.split(None, 1)
+    cmd = parts[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+    pid_hint = f"（当前活跃提案 #{active_pid}）" if active_pid else "（若无活跃提案，先查 list_pending_proposals 获取最新提案）"
+    mapping = {
+        "/闭环": f"请为当前提案{pid_hint}执行全自动深度学习闭环：1）调用 set_inspection_spec 确认检验规程与目标类别{('：' + arg) if arg else ''}；2）若画布尚未精标，调用 trigger_vlm_annotate 完成第 1 张单板精标；3）立即调用 start_maskflow_training 启动训练（刚体板件优先 ecc_transfer），并向我汇报右侧进度与下一步审批操作。",
+        "/规程": f"请为当前提案{pid_hint}调用 set_inspection_spec 制定或更新「检验规程与标注任务单」：{arg or '根据画面与需求确定最合适的判定模式、标注类别和迁移引擎'}。",
+        "/vlm标图": f"请立即为当前提案{pid_hint}调用 trigger_vlm_annotate 按当前检验规程对第 1 张样图执行 VLM 单板精标并刷新右侧画布。{('补充要求：' + arg) if arg else ''}",
+        "/ecc训练": f"请立即为当前提案{pid_hint}调用 start_maskflow_training(annotation_engine='ecc_transfer')，直接复用右侧画布精标框走 SIFT+RANSAC+ECC 刚体迁移并合成 20% 缺件负样本送训 YOLO11。{('补充说明：' + arg) if arg else ''}",
+        "/sam3试标": f"请立即为当前提案{pid_hint}调用 start_maskflow_training(annotation_engine='sam3_pilot')，先用 1 张样图执行 SAM3 试标校准，再通过 get_maskflow_status 汇报试标效果。{('目标：' + arg) if arg else ''}",
+        "/状态": f"请调用 get_factory_overview、list_pending_proposals 和 get_maskflow_status，简明汇总当前在线工位算法包、待审提案以及深度学习训练任务的实时状态。{arg}",
+        "/良率": f"请调用 get_factory_overview 和 analyze_defect_patterns，分析全厂整体良率与各料号表现，找出良率最低的料号并用 chart 图表对比。{arg}",
+        "/判图": f"请调用 inspect_ng_record_images 获取最新一条 NG 抓拍图（{arg or '全厂最新'}），用 Read 亲眼看图判断是真不良还是算法误判，并在回答中用 gallery 展示对比图。",
+        "/调优": f"请诊断{arg or '当前良率最低料号'}的误报原因，查阅工厂工艺记忆后调用 stage_tuning_proposal 生成一份通过三维防漏检守护回归的候选调优提案。",
+    }
+    return cmd, arg, mapping.get(cmd, txt)
 
 
 def _extract_suggested_actions(text: str, latest_proposal: dict | None = None, overview: dict | None = None) -> list[dict]:
@@ -1107,7 +1133,8 @@ async def _run_claude_code_stream(
             hist_txt = "\n".join(f"- {m['role']}: {(m['content'] or '')[:240]}" for m in prior)
             ctx_notes.append(f"该对话此前记录:\n{hist_txt}")
 
-    final_prompt = f"[当前工作台上下文]\n" + "\n\n".join(ctx_notes) + f"\n\n[用户问题]\n{prompt}" if ctx_notes else prompt
+    _, _, expanded_prompt = _expand_slash_prompt(prompt, active_pid=active_pid)
+    final_prompt = f"[当前工作台上下文]\n" + "\n\n".join(ctx_notes) + f"\n\n[用户问题]\n{expanded_prompt}" if ctx_notes else expanded_prompt
 
     got_stream_text = False
     got_stream_thinking = False
@@ -1240,8 +1267,17 @@ async def _run_local_tool_agent_stream(
         await send_event({"type": "tool_result", "tool": entry})
         return res
 
-    is_tune = any(k in prompt for k in ("调优", "调参", "放宽", "阈值", "色偏", "抗反光", "容差", "修复", "误报")) or bool(context.get("fp_video_id"))
-    thinking_txt = f"正在围绕「{prompt[:44]}」调用中枢工具链执行{'三维防漏检调优回归' if is_tune else '全厂质检数据分析'}。"
+    active_pid = int(context.get("proposal_id") or 0)
+    if not active_pid and session_id:
+        conn = db.get_conn()
+        pr = conn.execute("SELECT id FROM ai_proposals WHERE session_id=? ORDER BY id DESC LIMIT 1", (session_id,)).fetchone()
+        conn.close()
+        if pr:
+            active_pid = int(pr["id"])
+    slash_cmd, slash_arg, _ = _expand_slash_prompt(prompt, active_pid=active_pid)
+
+    is_tune = (slash_cmd == "/调优") or (not slash_cmd and (any(k in prompt for k in ("调优", "调参", "放宽", "阈值", "色偏", "抗反光", "容差", "修复", "误报")) or bool(context.get("fp_video_id"))))
+    thinking_txt = f"正在执行「{slash_cmd or prompt[:44]}」工具链..."
     await send_event({"type": "thinking_delta", "text": thinking_txt})
 
     ov = await exec_local("get_factory_overview", _tool_get_factory_overview, {})
@@ -1249,7 +1285,108 @@ async def _run_local_tool_agent_stream(
     if fallback_note:
         lines.append(f"> {fallback_note}\n")
 
-    if is_tune:
+    handled_slash = False
+    if slash_cmd == "/状态":
+        handled_slash = True
+        from hub.services import maskflow_training
+        mf_jobs = await exec_local("get_maskflow_status", lambda: {"jobs": maskflow_training.list_jobs()[:5]}, {})
+        props = await exec_local("list_pending_proposals", lambda: {"proposals": agent_runner.list_proposals(limit=8)}, {})
+        lines.append("### 产线与深度学习闭环实时状态\n")
+        if ov.get("stations_live"):
+            lines.append("| 工位 | 当前加载算法 | IP | 心跳 |")
+            lines.append("| :--- | :--- | :--- | :--- |")
+            for st in ov["stations_live"]:
+                lines.append(f"| **{st['station_id']}** | `{st.get('loaded_model') or '-'} {st.get('loaded_version') or ''}` | {st.get('ip_addr') or '-'} | {st.get('last_heartbeat') or '-'} |")
+        jobs_list = mf_jobs.get("jobs") or []
+        if jobs_list:
+            lines.append("\n### 近期深度学习训练任务\n")
+            for j in jobs_list[:4]:
+                lines.append(f"- **任务 #{j['id']}**（{j.get('model_code')} · 提案 #{j.get('proposal_id') or '-'}）：`{j.get('stage_label') or j.get('status')}` — {j.get('detail') or ''}")
+        pend = [p for p in (props.get("proposals") or []) if p.get("status") in ("pending", "training_active", "planning", "needs_clarify")]
+        if pend:
+            lines.append(f"\n当前待处理提案共 **{len(pend)} 项**：" + "、".join(f"#{p['id']} {p['model_code']}" for p in pend[:5]))
+
+    elif slash_cmd == "/规程" and active_pid:
+        handled_slash = True
+        sp_res = await exec_local(
+            "set_inspection_spec",
+            lambda: {"ok": True, "proposal": agent_runner.update_proposal_inspection_spec(active_pid, intent=slash_arg)},
+            {"proposal_id": active_pid, "intent": slash_arg},
+        )
+        if sp_res.get("proposal"):
+            staged_proposal = sp_res["proposal"]
+            await send_event({"type": "proposal", "proposal": staged_proposal})
+            sp = staged_proposal.get("inspection_spec") or {}
+            lines.append(f"### 提案 #{active_pid} 检验规程与标注任务单已更新\n")
+            lines.append(f"- **判定模式**：`{sp.get('judgement_mode')}`")
+            lines.append(f"- **推荐迁移引擎**：`{sp.get('annotation_engine')}`")
+            lines.append(f"- **目标类别**：`{'、'.join(sp.get('target_labels') or []) or '沿用画布框'}`")
+            lines.append("\n下一步可输入 `/vlm标图` 精标第 1 张，或直接输入 `/ecc训练` 启动自动迁移训练。")
+
+    elif slash_cmd in ("/ecc训练", "/sam3试标", "/闭环") and active_pid:
+        handled_slash = True
+        from hub.services import maskflow_training
+        prop_cur = agent_runner.get_proposal(active_pid)
+        if not prop_cur:
+            lines.append(f"未找到活跃提案 #{active_pid}，请先点选右侧提案或点击左下角「+ 上传样图」。")
+        else:
+            if slash_cmd == "/闭环" and slash_arg:
+                sp_res = await exec_local(
+                    "set_inspection_spec",
+                    lambda: {"ok": True, "proposal": agent_runner.update_proposal_inspection_spec(active_pid, intent=slash_arg)},
+                    {"proposal_id": active_pid, "intent": slash_arg},
+                )
+                if sp_res.get("proposal"):
+                    prop_cur = sp_res["proposal"]
+            spec = prop_cur.get("inspection_spec") or {}
+            eng = "sam3_pilot" if slash_cmd == "/sam3试标" else (spec.get("annotation_engine") or "ecc_transfer")
+            if eng == "ecc_transfer" and not (prop_cur.get("annotations") or []):
+                eng = "sam3_pilot"
+            mf_res = await exec_local(
+                "start_maskflow_training",
+                lambda: {
+                    "ok": True,
+                    "job": maskflow_training.create_job(
+                        prop_cur["model_code"], "detection",
+                        slash_arg or "、".join(spec.get("target_labels") or []) or prop_cur.get("input_intent") or "",
+                        [], proposal_media=prop_cur.get("media_path"), proposal_id=active_pid,
+                        pilot_first=(eng == "sam3_pilot"), annotation_engine=eng,
+                        inspection_spec=spec, template_annotations=prop_cur.get("annotations") or None,
+                        board_crop_mode=spec.get("board_crop_mode") or "none", auto_epochs=True,
+                    ),
+                    "proposal": agent_runner.get_proposal(active_pid),
+                },
+                {"proposal_id": active_pid, "annotation_engine": eng},
+            )
+            if mf_res.get("proposal"):
+                staged_proposal = mf_res["proposal"]
+                await send_event({"type": "proposal", "proposal": staged_proposal})
+            j = mf_res.get("job") or {}
+            if mf_res.get("error"):
+                lines.append(f"启动深度学习任务失败：{mf_res['error']}")
+            else:
+                lines.append(f"### 已启动深度学习闭环任务 #{j.get('id', '')}（`{eng}`）\n")
+                lines.append(f"- **状态**：{j.get('stage_label') or j.get('status')} — {j.get('detail') or ''}")
+                lines.append("- **自动化链路**：标注迁移 → YOLO11 自动训练 → 达标后自动拉回 ONNX 成包并跑通防漏检守护矩阵。")
+                lines.append("\n右侧面板已自动切换为实时进度卡，完成后只需点击「批准发布」即可下发工位。")
+
+    elif slash_cmd == "/判图":
+        handled_slash = True
+        ng_res = await exec_local("inspect_ng_record_images", lambda: _tool_inspect_ng_record_images(0, slash_arg), {"model_code": slash_arg})
+        if ng_res.get("error"):
+            lines.append(f"当前暂无可核查的 NG 记录：{ng_res['error']}")
+        else:
+            lines.append(f"### 最新 NG 抓拍记录：`{ng_res['sn']}`（{ng_res['model_code']} {ng_res['pack_version']}）\n")
+            lines.append(f"- **工位**：{ng_res['station_id']} · **摆正角**：{ng_res['angle_deg']}° · **ECC**：{ng_res['ecc']}")
+            if ng_res.get("defects"):
+                lines.append("- **缺陷摘要**：" + "；".join(f"Step {d.get('step')}: {d.get('reason')}" for d in ng_res["defects"][:3]))
+            imgs = ng_res.get("images") or []
+            if imgs:
+                gal = [{"url": im["image_url"], "caption": f"Step {im['step']}: {im['reason']}" if im.get("step") else im.get("reason", "总览图")} for im in imgs[:3]]
+                lines.append("\n```gallery\n" + json.dumps(gal, ensure_ascii=False) + "\n```\n")
+            lines.append("切换到 **Claude Code** 内核可由视觉模型直接看图辨别真不良与算法误判。")
+
+    if is_tune and not handled_slash:
         # Resolve target model
         mc = (context.get("model_code") or "").strip().upper()
         if not mc:
@@ -1304,7 +1441,7 @@ async def _run_local_tool_agent_stream(
                         lines.append(f"| {c['group']} | {c['label']} | {c['before']} | **{c['actual']}** | {'通过' if c['passed'] else '未通过'} |")
                     lines.append("\n已在右侧打开验证与审批面板，你可以直接点击任意测试行看对比图、手工微调参数一键复测，确认无误后点击「确认发布并下发工位」。")
 
-    if not staged_proposal:
+    if not staged_proposal and not handled_slash:
         df = await exec_local("analyze_defect_patterns", _tool_analyze_defect_patterns, {})
         k = ov["kpi"]
         lines.append("### 全厂质检态势总览\n")

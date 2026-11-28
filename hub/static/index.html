@@ -162,8 +162,8 @@
   .topbar-right { display: flex; align-items: center; gap: 10px; }
   .engine-label { font-size: 12px; color: var(--text-2); white-space: nowrap; }
 
-  .content { padding: 20px 24px 36px; max-width: 1400px; width: 100%; }
-  .view { display: none; }
+  .content { padding: 18px 22px 32px; max-width: 1400px; width: 100%; min-width: 0; }
+  .view { display: none; min-width: 0; }
   .view.active { display: block; animation: viewIn .24s var(--ease-spring) both; }
 
   /* TACTILE BUTTONS */
@@ -580,9 +580,15 @@
   .seg button.active { background: rgba(255,255,255,.1); color: #fff; font-weight: 600; }
 
   /* TABLE */
-  .table-wrap { overflow-x: auto; }
+  .table-wrap { width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  #view-results .card { overflow: hidden; }
   table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  #view-results th, #view-results td { padding: 7px 6px; font-size: 11.5px; }
+  #view-results .thumb { width: 54px; height: 32px; }
+  .res-summary-cell {
+    max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
   th { font-size: 11.5px; color: var(--muted); font-weight: 500; white-space: nowrap; }
   tbody tr { transition: background .12s; }
   tbody tr:hover td { background: rgba(255,255,255,.025); }
@@ -693,13 +699,19 @@
     background: var(--cl-bg); color: var(--cl-text); position: relative;
   }
 
-  /* Collapsible Left History Drawer (hidden by default — zero double-sidebar clutter) */
+  /* Collapsible Left History Drawer (overlay below 1480px so 3 panes never crush center chat) */
   .ag-rail {
-    width: 248px; flex-shrink: 0; background: var(--cl-drawer);
+    width: 244px; flex-shrink: 0; background: var(--cl-drawer);
     border-right: 1px solid var(--cl-border);
     display: none; flex-direction: column; min-height: 0;
   }
   .ag-rail.open { display: flex; }
+  @media (max-width: 1479px) {
+    .ag-rail.open {
+      position: absolute; left: 0; top: 0; bottom: 0; z-index: 28;
+      box-shadow: 12px 0 32px rgba(0, 0, 0, 0.52);
+    }
+  }
   .ag-rail-top {
     padding: 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
     border-bottom: 1px solid var(--cl-border);
@@ -729,7 +741,7 @@
 
   /* Main Center Canvas */
   .ag-main {
-    flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; position: relative;
+    flex: 1 1 380px; min-width: 360px; display: flex; flex-direction: column; min-height: 0; position: relative;
   }
   .ag-bar {
     height: 48px; flex-shrink: 0; padding: 0 18px;
@@ -792,10 +804,10 @@
 
   /* Active Reading Stream */
   .ag-scroll {
-    flex: 1; overflow-y: auto; padding: 14px 24px 28px; min-height: 0;
+    flex: 1; overflow-y: auto; padding: 14px 22px 52px; min-height: 0;
   }
   .ag-thread {
-    max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 26px;
+    max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 24px;
   }
 
   /* User Message (Warm Claude Pill) */
@@ -849,21 +861,28 @@
   .cl-step.error .cl-step-dot { border-color: #f87171; background: #f87171; }
 
   .cl-step details > summary {
-    padding: 4px 6px; border-radius: 6px; list-style: none; cursor: pointer; user-select: none;
-    display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    font-size: 12.5px; color: var(--cl-text-2); transition: background .12s;
+    padding: 5px 8px; border-radius: 6px; list-style: none; cursor: pointer; user-select: none;
+    display: flex; align-items: center; justify-content: space-between; gap: 6px 10px; flex-wrap: wrap;
+    font-size: 12px; color: var(--cl-text-2); transition: background .12s;
   }
   .cl-step details > summary::-webkit-details-marker { display: none; }
   .cl-step details > summary:hover { background: var(--cl-hover); color: var(--cl-text); }
-  .cl-step-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
-  .cl-step-name { color: var(--cl-text); font-weight: 500; }
+  .cl-step-left {
+    display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 180px; overflow: hidden;
+  }
+  .cl-step-name {
+    color: var(--cl-text); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
   .cl-step-fn {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
-    color: var(--cl-muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px;
+    color: var(--cl-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 145px; opacity: 0.78;
   }
   .cl-step-right {
-    font-size: 11.5px; color: var(--cl-muted); white-space: nowrap;
-    display: flex; align-items: center; gap: 8px;
+    font-size: 11px; color: var(--cl-muted); white-space: nowrap; flex-shrink: 0;
+    display: flex; align-items: center; gap: 6px; max-width: 100%; overflow: hidden;
+  }
+  .cl-step-right > span:first-child {
+    overflow: hidden; text-overflow: ellipsis; max-width: 210px;
   }
   .cl-step-payload {
     margin: 6px 0 4px 6px; padding: 9px 11px; border-radius: 8px;
@@ -942,16 +961,65 @@
 
   /* Iconic Claude Rounded Composer */
   .ag-composer-wrap {
-    flex-shrink: 0; padding: 8px 24px 22px;
+    flex-shrink: 0; padding: 8px 22px 18px; position: relative;
     background: linear-gradient(180deg, rgba(11,16,27,0), var(--cl-bg) 32%);
   }
   .ag-composer {
     max-width: 720px; width: 100%; margin: 0 auto; background: var(--cl-surface);
     border: 1px solid var(--cl-border-hi); border-radius: 16px;
-    padding: 13px 13px 10px 16px;
+    padding: 12px 13px 9px 15px; position: relative;
     box-shadow: 0 6px 26px rgba(0, 0, 0, 0.28);
-    transition: border-color .16s, box-shadow .16s;
+    transition: border-color .16s, box-shadow .16s, background .16s;
   }
+  .ag-composer.drag-over {
+    border-color: #3b82f6;
+    background: rgba(37, 99, 235, 0.10);
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.22);
+  }
+  /* Floating /xx Slash Command Palette */
+  .ag-slash-menu {
+    display: none; position: absolute; left: 0; right: 0; bottom: calc(100% + 8px); z-index: 40;
+    background: #0f1625; border: 1px solid rgba(59, 130, 246, 0.38); border-radius: 12px;
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.58); overflow: hidden; max-height: 310px;
+    flex-direction: column;
+  }
+  .ag-slash-menu.open { display: flex; }
+  .ag-slash-head {
+    padding: 6px 12px; font-size: 11px; color: var(--muted); border-bottom: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: center; background: rgba(255,255,255,0.02);
+  }
+  .ag-slash-list { overflow-y: auto; padding: 4px; display: flex; flex-direction: column; gap: 2px; }
+  .ag-slash-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 7px 10px; border-radius: 8px; cursor: pointer; border: none; background: transparent;
+    color: var(--text); text-align: left; width: 100%; font-family: inherit;
+    transition: background .1s;
+  }
+  .ag-slash-item:hover, .ag-slash-item.active { background: rgba(37, 99, 235, 0.20); }
+  .ag-slash-cmd {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px;
+    font-weight: 600; color: #93c5fd; white-space: nowrap; flex-shrink: 0; min-width: 82px;
+  }
+  .ag-slash-desc {
+    flex: 1; font-size: 12px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .ag-slash-tag {
+    font-size: 10.5px; color: var(--muted); padding: 1px 6px; border-radius: 4px;
+    border: 1px solid var(--border); white-space: nowrap; flex-shrink: 0;
+  }
+  .ag-file-attach {
+    max-width: 720px; width: 100%; margin: 0 auto 8px; padding: 8px 12px; border-radius: 10px;
+    background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.32);
+    display: none; align-items: center; gap: 8px; flex-wrap: wrap;
+  }
+  .ag-comp-btn {
+    display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; border-radius: 7px;
+    border: 1px solid var(--border); background: rgba(255,255,255,0.03); color: var(--text-2);
+    font-size: 11.5px; font-weight: 500; cursor: pointer; white-space: nowrap;
+    transition: background .14s, color .14s, border-color .14s;
+  }
+  .ag-comp-btn:hover { background: rgba(255,255,255,0.08); color: var(--text); border-color: rgba(255,255,255,0.20); }
+  .ag-comp-btn.slash-btn { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #93c5fd; border-color: rgba(59,130,246,0.32); }
   .ag-composer:focus-within {
     border-color: rgba(59, 130, 246, 0.50);
     box-shadow: 0 8px 30px rgba(0, 0, 0, 0.34);
@@ -996,10 +1064,41 @@
 
   /* Unified On-Demand Right Side Panel (Proposal Artifact / Factory Memory / Factory Stats) */
   .ag-side-pane {
-    width: clamp(420px, 46%, 540px); flex-shrink: 0; border-left: 1px solid var(--border);
+    width: clamp(390px, 42%, 500px); flex-shrink: 0; border-left: 1px solid var(--border);
     background: var(--sidebar); display: none; flex-direction: column; min-height: 0; overflow-x: hidden;
   }
   .ag-side-pane.open { display: flex; }
+  .wb-art-imgbox {
+    background: #05080f; border: 1px solid var(--border); border-radius: 8px; padding: 6px;
+    display: flex; align-items: center; justify-content: center; overflow: hidden; width: 100%;
+  }
+  .wb-art-imgbox img {
+    max-width: 100%; width: auto; height: auto; max-height: 225px; object-fit: contain;
+    border-radius: 5px; display: block;
+  }
+  .wb-code-view {
+    background: #080c15; border: 1px solid var(--border); border-radius: 8px; padding: 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; line-height: 1.55;
+    color: #cbd5e1; white-space: pre-wrap; word-break: break-word; overflow-x: auto; max-width: 100%; margin: 0;
+  }
+  .prop-loop-bar {
+    display: flex; flex-direction: column; gap: 7px; padding: 9px 10px; border-radius: 8px;
+    background: rgba(37, 99, 235, 0.07); border: 1px solid rgba(59, 130, 246, 0.26);
+  }
+  .prop-loop-steps {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px;
+  }
+  .prop-loop-step {
+    padding: 4px 3px; border-radius: 5px; text-align: center; font-size: 10.5px;
+    border: 1px solid var(--border); background: rgba(255,255,255,0.03); color: var(--muted);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .prop-loop-step.done { border-color: rgba(16,185,129,0.4); background: rgba(16,185,129,0.12); color: #86efac; }
+  .prop-loop-step.active { border-color: rgba(59,130,246,0.65); background: rgba(37,99,235,0.22); color: #93c5fd; font-weight: 600; }
+  .prop-canvas-toggle-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
+    padding: 8px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border);
+  }
   .ag-side-head {
     padding: 12px 14px; border-bottom: 1px solid var(--border);
     display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0;
@@ -1045,7 +1144,7 @@
   }
   .prop-guard-ok { background: rgba(16,185,129,0.10); border: 1px solid rgba(16,185,129,0.28); color: #86efac; }
   .prop-guard-warn { background: rgba(239,68,68,0.10); border: 1px solid rgba(239,68,68,0.32); color: #fca5a5; }
-  .tweak-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .tweak-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; }
   .tweak-field { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; color: var(--text-2); }
   .tweak-field input[type="number"] { padding: 5px 8px; font-size: 12px; }
   .mem-card {
@@ -1302,10 +1401,22 @@
           <div class="ag-composer-wrap">
             <div class="ag-prop-banner" id="ag-prop-banner"></div>
             <div class="ag-ctx-attach" id="ag-ctx-attach"></div>
-            <div class="ag-composer">
-              <textarea id="ag-input" rows="1" placeholder="问质量数据、看图判真假缺陷，或直接指令调优某料号算法..." oninput="autoGrowAgInput(this)" onkeydown="onAgKeyDown(event)"></textarea>
+            <div class="ag-file-attach" id="ag-file-attach"></div>
+            <div class="ag-composer" id="ag-composer-box"
+                 ondragover="onAgComposerDragOver(event)" ondragleave="onAgComposerDragLeave(event)" ondrop="onAgComposerDrop(event)">
+              <div class="ag-slash-menu" id="ag-slash-menu" role="listbox" aria-label="快捷斜杠指令">
+                <div class="ag-slash-head">
+                  <span>快捷指令</span>
+                  <span>↑↓ 选择 · Enter / Tab 确认 · Esc 关闭</span>
+                </div>
+                <div class="ag-slash-list" id="ag-slash-list"></div>
+              </div>
+              <textarea id="ag-input" rows="1" placeholder="输入 / 唤出快捷指令，拖入样图/视频建新料号，或直接对话调优..." oninput="onAgInputChange(this)" onkeydown="onAgKeyDown(event)"></textarea>
+              <input type="file" id="ag-chat-file" accept=".mp4,.avi,.mov,.mkv,.png,.jpg,.jpeg,.bmp,.webp" style="display:none;" onchange="onAgChatFilePicked(this)" />
               <div class="ag-comp-bar">
                 <div class="ag-comp-left">
+                  <button type="button" class="ag-comp-btn slash-btn" onclick="toggleSlashMenuFromBtn()" title="快捷斜杠指令 (/闭环 /规程 /ecc训练 /良率...)">/ 指令</button>
+                  <button type="button" class="ag-comp-btn" onclick="document.getElementById('ag-chat-file').click()" title="上传样图或视频，在对话中直接创建新料号方案">+ 样图/视频</button>
                   <select id="ag-kernel-sel" class="ag-kernel-sel" onchange="onAgKernelChange()" title="切换推理内核">
                     <option value="claude_code">Claude Code</option>
                     <option value="local_fast">本地快速引擎</option>
@@ -1322,10 +1433,10 @@
               </div>
             </div>
             <div class="ag-pills-wrap">
-              <button class="cl-pill" onclick="agSend('分析当前全厂整体良率和各料号表现，找出良率最低的料号并用图表对比')">全厂良率分析</button>
-              <button class="cl-pill" onclick="agSend('调取最近一条 NG 检测记录的抓拍图，帮我视觉判断是真不良还是算法误判')">看图判真假缺陷</button>
-              <button class="cl-pill" onclick="agSend('检查当前良率最低料号的误报原因，结合工艺记忆生成一份通过三维防漏检守护的调优提案')">诊断并生成调优提案</button>
-              <button class="cl-pill" onclick="agSend('生成一份本班次质量分析简报，包含双工位对比、高频不良与优化建议')">本班次质量简报</button>
+              <button class="cl-pill" onclick="document.getElementById('ag-chat-file').click()">上传样图建新料号</button>
+              <button class="cl-pill" onclick="agSend('/良率')">/良率 全厂分析</button>
+              <button class="cl-pill" onclick="agSend('/判图')">/判图 NG 真假归因</button>
+              <button class="cl-pill" onclick="agSend('/状态')">/状态 工位与训练</button>
             </div>
           </div>
 
@@ -1362,12 +1473,14 @@
                   <button class="btn btn-xs" onclick="overrideActiveProposalRoute()">切换路线</button>
                 </div>
               </div>
+              <div id="prop-loop-bar" style="display:none;"></div>
               <div id="prop-timeline-wrap" style="display:none;"></div>
               <div id="prop-guard-banner"></div>
               <div style="font-size:12px;color:var(--text-2);line-height:1.55;" id="prop-diagnosis"></div>
 
               <div id="prop-spec-section" style="display:none;padding:10px;border-radius:8px;background:var(--bg);border:1px solid var(--border);flex-direction:column;gap:7px;"></div>
               <div id="prop-dl-card-section" style="display:none;"></div>
+              <div id="prop-canvas-toggle-bar" class="prop-canvas-toggle-bar" style="display:none;"></div>
 
               <!-- ADAPTIVE VISUAL STAGE: Canvas ROI (terminal/surface) OR Key Steps (led) OR Training Data -->
               <div id="prop-canvas-section" style="display:none;">
@@ -1867,23 +1980,27 @@ async function loadResultsFiltered() {
   const results = await api(url);
   cacheResults = results;
 
-  document.getElementById('tb-results').innerHTML = results.length ? results.map((r, idx) => `
+  document.getElementById('tb-results').innerHTML = results.length ? results.map((r, idx) => {
+    const sumTxt = r.defects.length
+      ? `Step ${r.defects[0].step}: ${r.defects[0].reason}${r.defects.length>1?' (+'+(r.defects.length-1)+')':''}`
+      : `${r.checked_steps} 步正常`;
+    return `
     <tr>
       <td style="color:var(--muted);white-space:nowrap;">${r.created_at.slice(5)}</td>
-      <td style="white-space:nowrap;font-weight:600;">${r.sn}</td>
-      <td style="white-space:nowrap;">${r.model_code} <span style="color:var(--muted);">${r.pack_version}</span></td>
+      <td style="white-space:nowrap;font-weight:600;">${escHtml(r.sn)}</td>
+      <td style="white-space:nowrap;">${escHtml(r.model_code)} <span style="color:var(--muted);">${escHtml(r.pack_version)}</span></td>
       <td style="white-space:nowrap;"><span class="tag ${r.overall==='PASS'?'tag-pass':(r.overall==='ENV_WARN'?'tag-warn':'tag-ng')}"><span class="dot ${r.overall==='PASS'?'dot-green':'dot-red'}"></span>${r.overall}${r.ng_count>0?' '+r.ng_count:''}</span>${r.flagged_fp?' <span class="tag tag-blue">已反推</span>':''}</td>
       <td style="white-space:nowrap;color:var(--text-2);">${r.angle_deg>=0?'+':''}${r.angle_deg}°</td>
-      <td style="min-width:160px;">
-        ${r.defects.length ? `<span class="reason-text">Step ${r.defects[0].step}: ${r.defects[0].reason}${r.defects.length>1?' (+'+(r.defects.length-1)+')':''}</span>` : `<span class="ok-text">${r.checked_steps} 步正常</span>`}
+      <td class="res-summary-cell" title="${escHtml(sumTxt)}">
+        ${r.defects.length ? `<span class="reason-text">${escHtml(sumTxt)}</span>` : `<span class="ok-text">${escHtml(sumTxt)}</span>`}
       </td>
       <td>${r.image_rel ? `<img class="thumb" src="/api/files/${r.image_rel}" onclick="openResultDetailObj(cacheResults[${idx}])" />` : '-'}</td>
       <td style="white-space:nowrap;">
         <button class="btn btn-xs" onclick="openResultDetailObj(cacheResults[${idx}])">详情</button>
         ${r.overall==='NG' ? `<button class="btn btn-xs" onclick="diagnoseResultWithAI(${idx})">AI 判真假</button>` : ''}
       </td>
-    </tr>
-  `).join('') : '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:24px;">无匹配记录</td></tr>';
+    </tr>`;
+  }).join('') : '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:24px;">无匹配记录</td></tr>';
 }
 
 function setResFilter(val, btn) {
@@ -2858,6 +2975,10 @@ const AG = {
   pendingProposals: [],
   activeProposal: null,
   sideMode: '',
+  pendingFile: null,
+  pendingFileCode: '',
+  _lastInboxSig: '',
+  _canvasExpandedMap: {},
 };
 
 function renderGalleryBlock(jsonStr) {
@@ -3054,6 +3175,10 @@ function openAgSidePane(mode) {
     closeAgSidePane();
     return;
   }
+  if (window.innerWidth < 1480) {
+    const rail = document.getElementById('ag-rail');
+    if (rail) rail.classList.remove('open');
+  }
   AG.sideMode = mode;
   pane.classList.add('open');
   ['proposal', 'memory', 'stats'].forEach(k => {
@@ -3152,6 +3277,10 @@ function renderAgInboxList() {
   const el = document.getElementById('ag-inbox-list');
   if (!el) return;
   const list = AG.pendingProposals || [];
+  const activeId = AG.activeProposal ? AG.activeProposal.id : 0;
+  const sig = JSON.stringify([activeId, list.map(p => [p.id, p.status, p.scene_type, p.model_code, p.title])]);
+  if (AG._lastInboxSig === sig) return;
+  AG._lastInboxSig = sig;
   if (!list.length) {
     el.innerHTML = '<div style="padding:8px 10px;font-size:11.5px;color:var(--muted);">暂无待审提案</div>';
     return;
@@ -3165,7 +3294,7 @@ function renderAgInboxList() {
   };
   el.innerHTML = list.map(p => {
     const [stLbl, stCls] = stMap[p.status] || [p.status, ''];
-    const active = AG.activeProposal && AG.activeProposal.id === p.id;
+    const active = activeId === p.id;
     return `
       <div class="inbox-item ${active ? 'active' : ''}" onclick="openInboxProposal(${p.id}, '${escHtml(p.session_id || '')}')">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
@@ -3178,6 +3307,10 @@ function renderAgInboxList() {
 }
 
 async function openInboxProposal(pid, sid) {
+  if (window.innerWidth < 1480) {
+    const rail = document.getElementById('ag-rail');
+    if (rail) rail.classList.remove('open');
+  }
   if (sid) await agSelectSession(sid);
   await openProposalArtifact(pid);
   renderAgInboxList();
@@ -3291,21 +3424,71 @@ async function openProposalArtifact(propOrId) {
     if (rSel && ['led_marquee', 'terminal_wiring', 'surface_defect'].includes(sc)) rSel.value = sc;
     document.getElementById('prop-route-switch-wrap').style.display = (p.proposal_kind === 'new_scene' && p.status !== 'approved') ? 'flex' : 'none';
 
-    // Compact S0->S4 Timeline
+    // Compact S0->S4 Timeline (defensively strip any empty parentheses from historical logs)
     const tlWrap = document.getElementById('prop-timeline-wrap');
     if (p.timeline && p.timeline.length) {
       tlWrap.style.display = 'block';
-      tlWrap.innerHTML = `<div class="prop-tl">${p.timeline.map(s => `
+      tlWrap.innerHTML = `<div class="prop-tl">${p.timeline.map(s => {
+        const cleanDetail = String(s.detail || '').replace(/（\s*）|\(\s*\)/g, '');
+        return `
         <div class="prop-tl-row">
           <span><span class="dot ${s.status==='done'?'dot-green':(s.status==='error'?'dot-red':'dot-live')}" style="margin-right:6px;"></span>${escHtml(s.label)}</span>
-          <span style="color:var(--muted);max-width:56%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(s.detail || '')}</span>
-        </div>`).join('')}</div>`;
+          <span style="color:var(--muted);max-width:56%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escHtml(cleanDetail)}">${escHtml(cleanDetail)}</span>
+        </div>`;
+      }).join('')}</div>`;
     } else {
       tlWrap.style.display = 'none';
     }
 
     const mfJob = p.training_job || null;
     const mfActive = mfJob && !['completed', 'failed', 'cancelled'].includes(mfJob.status);
+    const hasBoxes = Array.isArray(p.annotations) && p.annotations.length > 0;
+    const hasOnnxPack = !!(p.after_params && (p.after_params.onnx_protocol || p.after_params.mode === 'onnx'));
+
+    // Guided 4-Step Autonomous Closed-Loop Ribbon (for non-LED visual proposals)
+    const loopBar = document.getElementById('prop-loop-bar');
+    if (loopBar && sc !== 'led_marquee' && p.status !== 'planning' && p.status !== 'needs_clarify') {
+      const stepIdx = p.status === 'approved' ? 5
+        : (hasOnnxPack && p.guard_passed) ? 4
+        : (mfActive || mfJob) ? 3
+        : hasBoxes ? 2 : 1;
+      const steps = [
+        { idx: 1, label: '1. 检验规程' },
+        { idx: 2, label: '2. 画布精标' },
+        { idx: 3, label: '3. 深度闭环' },
+        { idx: 4, label: '4. 守护上线' },
+      ];
+      let nextHint = '';
+      let nextBtn = '';
+      if (p.status === 'approved') {
+        nextHint = '当前方案已发布上线，可在工位屏实时验证。';
+      } else if (hasOnnxPack && p.guard_passed) {
+        nextHint = 'ONNX 成包且防漏检守护全绿，点击底部「批准发布」即可下发工位。';
+        nextBtn = `<button class="btn btn-primary btn-xs" onclick="approveActiveProposal()">立即批准发布</button>`;
+      } else if (mfActive) {
+        nextHint = `深度学习后台推进中（${mfJob.stage_label || mfJob.status}），完成后将自动回传成包。`;
+      } else if (hasBoxes) {
+        nextHint = `画布已有 ${p.annotations.length} 个精标框，可直接一键 ECC 迁移并送训 YOLO11。`;
+        nextBtn = `<button class="btn btn-primary btn-xs" id="prop-quick-ecc-btn" onclick="quickLaunchEccFromCanvas()">一键 ECC 迁移训练</button>`;
+      } else {
+        nextHint = '先由 VLM 按规程自动精标第 1 张样图，再一键迁移训练。';
+        nextBtn = `<button class="btn btn-primary btn-xs" onclick="agSend('/vlm标图')">VLM 精标第 1 张</button>`;
+      }
+      loopBar.style.display = 'block';
+      loopBar.innerHTML = `
+        <div class="prop-loop-bar">
+          <div class="prop-loop-steps">
+            ${steps.map(st => `<div class="prop-loop-step ${stepIdx > st.idx ? 'done' : (stepIdx === st.idx ? 'active' : '')}">${st.label}</div>`).join('')}
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <span style="font-size:11.5px;color:var(--text-2);flex:1;min-width:160px;">${escHtml(nextHint)}</span>
+            ${nextBtn}
+          </div>
+        </div>`;
+    } else if (loopBar) {
+      loopBar.style.display = 'none';
+    }
+
     if (p.status === 'planning') {
       document.getElementById('prop-guard-banner').innerHTML = `<div class="prop-guard-banner"><span class="spinner"></span><span>AI 正在执行场景路由、沙箱试建模与守护矩阵验收...</span></div>`;
       propPollTimer = setTimeout(() => { if (AG.activeProposal && AG.activeProposal.id === p.id) openProposalArtifact(p.id); }, 2000);
@@ -3333,29 +3516,27 @@ async function openProposalArtifact(propOrId) {
           <span style="font-size:11.5px;font-weight:600;color:var(--text);">检验规程与标注任务单</span>
           <button class="btn btn-xs" id="prop-save-spec-btn" onclick="saveActiveInspectionSpec()">保存规程</button>
         </div>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
-          <label class="tweak-field"><span>OK/NG 判定规则</span>
-            <select id="spec-jmode" style="padding:4px 6px;font-size:11.5px;">
-              <option value="slot_check" ${ispec.judgement_mode==='slot_check'?'selected':''}>槽位防漏装 + 防错插</option>
-              <option value="counting" ${ispec.judgement_mode==='counting'?'selected':''}>部件计数防漏装</option>
-              <option value="state_check" ${ispec.judgement_mode==='state_check'?'selected':''}>状态分类防反插/浮高</option>
-              <option value="defect" ${ispec.judgement_mode==='defect'?'selected':''}>瑕疵零容忍检出</option>
+        <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;">
+          <label class="tweak-field"><span>判定规则</span>
+            <select id="spec-jmode" style="padding:4px 5px;font-size:11px;">
+              <option value="slot_check" ${ispec.judgement_mode==='slot_check'?'selected':''}>槽位防漏+错插</option>
+              <option value="counting" ${ispec.judgement_mode==='counting'?'selected':''}>部件计数</option>
+              <option value="state_check" ${ispec.judgement_mode==='state_check'?'selected':''}>状态防反插</option>
+              <option value="defect" ${ispec.judgement_mode==='defect'?'selected':''}>瑕疵零容忍</option>
             </select></label>
-          <label class="tweak-field"><span>标注迁移引擎</span>
-            <select id="spec-engine" style="padding:4px 6px;font-size:11.5px;">
-              <option value="ecc_transfer" ${ispec.annotation_engine==='ecc_transfer'?'selected':''}>画布 1 张精标 + ECC 迁移</option>
-              <option value="sam3_pilot" ${ispec.annotation_engine==='sam3_pilot'?'selected':''}>SAM3 试标校准 (通用)</option>
+          <label class="tweak-field"><span>标注引擎</span>
+            <select id="spec-engine" style="padding:4px 5px;font-size:11px;">
+              <option value="ecc_transfer" ${ispec.annotation_engine==='ecc_transfer'?'selected':''}>画布 + ECC 迁移</option>
+              <option value="sam3_pilot" ${ispec.annotation_engine==='sam3_pilot'?'selected':''}>SAM3 试标</option>
             </select></label>
-        </div>
-        <div style="display:grid;grid-template-columns:2fr 1fr;gap:6px;">
-          <label class="tweak-field"><span>标注目标类别（顿号分隔）</span>
-            <input id="spec-labels" value="${escHtml((ispec.target_labels || []).join('、'))}" placeholder="白色接插件、黄色接插件、黑色蜂鸣器" style="padding:4px 7px;font-size:11.5px;" /></label>
           <label class="tweak-field"><span>板件裁切</span>
-            <select id="spec-crop" style="padding:4px 6px;font-size:11.5px;">
+            <select id="spec-crop" style="padding:4px 5px;font-size:11px;">
               <option value="none" ${ispec.board_crop_mode!=='auto_split_3'?'selected':''}>整图</option>
               <option value="auto_split_3" ${ispec.board_crop_mode==='auto_split_3'?'selected':''}>三联切单板</option>
             </select></label>
         </div>
+        <label class="tweak-field"><span>标注目标类别（顿号或换行分隔）</span>
+          <textarea id="spec-labels" rows="2" placeholder="白色接插件、黄色接插件、黑色蜂鸣器" style="padding:5px 7px;font-size:11.5px;line-height:1.45;resize:vertical;">${escHtml((ispec.target_labels || []).join('、'))}</textarea></label>
         <div style="font-size:11px;color:var(--muted);line-height:1.45;">${escHtml(ispec.sample_requirement || '')}</div>`;
     } else if (specSec) {
       specSec.style.display = 'none';
@@ -3367,36 +3548,54 @@ async function openProposalArtifact(propOrId) {
       window.renderInlineMaskFlowCard(p, dlHost);
     }
 
-    // Auto-morphing Right Visual Stage
+    // Auto-morphing Right Visual Stage (Canvas ALWAYS accessible via toggle even when DL/ONNX exists!)
     if (roiStudioInst) { roiStudioInst.destroy(); roiStudioInst = null; }
     const canvasSec = document.getElementById('prop-canvas-section');
+    const canvasToggleBar = document.getElementById('prop-canvas-toggle-bar');
     const ledStepsSec = document.getElementById('prop-led-steps-section');
     const trainSec = document.getElementById('prop-training-section');
     const proofBox = document.getElementById('prop-proof-box');
 
     canvasSec.style.display = 'none';
+    if (canvasToggleBar) canvasToggleBar.style.display = 'none';
     ledStepsSec.style.display = 'none';
     trainSec.style.display = 'none';
 
-    const hasOnnxPack = !!(p.after_params && (p.after_params.onnx_protocol || p.after_params.mode === 'onnx'));
+    const canShowCanvas = (sc === 'terminal_wiring' || sc === 'surface_defect') && p.media_url && p.status !== 'planning';
+    const defaultCollapsed = !!(mfActive || hasOnnxPack);
+    const canvasOpen = canShowCanvas && (
+      AG._canvasExpandedMap[p.id] !== undefined ? !!AG._canvasExpandedMap[p.id] : !defaultCollapsed
+    );
+
     if (p.status === 'need_training_data' && !mfJob) {
       trainSec.style.display = 'flex';
-    } else if ((sc === 'terminal_wiring' || sc === 'surface_defect') && p.media_url && p.status !== 'planning' && !mfActive && !hasOnnxPack) {
-      canvasSec.style.display = 'block';
-      const intentInput = document.getElementById('prop-vlm-intent');
-      if (intentInput.dataset.proposalId !== String(p.id)) {
-        intentInput.dataset.proposalId = String(p.id);
-        intentInput.value = p.input_intent || '';
+    } else if (canShowCanvas) {
+      if (canvasToggleBar && defaultCollapsed) {
+        canvasToggleBar.style.display = 'flex';
+        canvasToggleBar.innerHTML = `
+          <span style="font-size:11.5px;color:var(--text-2);font-weight:550;">交互画布参考框 (${(p.annotations || []).length} 框)</span>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="btn btn-xs" onclick="toggleProposalCanvas(${p.id})">${canvasOpen ? '收起画布' : '展开编辑画布'}</button>
+            ${hasBoxes ? `<button class="btn btn-primary btn-xs" onclick="quickLaunchEccFromCanvas()">用画布框 ECC 重训</button>` : ''}
+          </div>`;
       }
-      setVlmAnnotationBusy(false);
-      document.getElementById('prop-exp-yolo').href = `/api/annotations/${encodeURIComponent(p.model_code)}/export?fmt=yolo`;
-      document.getElementById('prop-exp-coco').href = `/api/annotations/${encodeURIComponent(p.model_code)}/export?fmt=coco`;
-      const host = document.getElementById('prop-roi-host');
-      roiStudioInst = new window.RoiStudio(host, {
-        sceneType: sc,
-        imageUrl: p.media_url,
-        boxes: p.annotations || [],
-      });
+      if (canvasOpen) {
+        canvasSec.style.display = 'block';
+        const intentInput = document.getElementById('prop-vlm-intent');
+        if (intentInput.dataset.proposalId !== String(p.id)) {
+          intentInput.dataset.proposalId = String(p.id);
+          intentInput.value = p.input_intent || '';
+        }
+        setVlmAnnotationBusy(false);
+        document.getElementById('prop-exp-yolo').href = `/api/annotations/${encodeURIComponent(p.model_code)}/export?fmt=yolo`;
+        document.getElementById('prop-exp-coco').href = `/api/annotations/${encodeURIComponent(p.model_code)}/export?fmt=coco`;
+        const host = document.getElementById('prop-roi-host');
+        roiStudioInst = new window.RoiStudio(host, {
+          sceneType: sc,
+          imageUrl: p.media_url,
+          boxes: p.annotations || [],
+        });
+      }
     } else if (sc === 'led_marquee' && p.status !== 'planning') {
       ledStepsSec.style.display = 'block';
       document.getElementById('prop-led-steps-strip').innerHTML = '<span style="font-size:11.5px;color:var(--muted);">加载关键步骤中...</span>';
@@ -3504,6 +3703,51 @@ async function openProposalArtifact(propOrId) {
     }
   } catch (e) {
     showToast('加载提案失败: ' + e.message, 4000);
+  }
+}
+
+function toggleProposalCanvas(pid) {
+  const p = AG.activeProposal;
+  if (!p || p.id !== pid) return;
+  const mfJob = p.training_job || null;
+  const mfActive = mfJob && !['completed', 'failed', 'cancelled'].includes(mfJob.status);
+  const hasOnnxPack = !!(p.after_params && (p.after_params.onnx_protocol || p.after_params.mode === 'onnx'));
+  const cur = AG._canvasExpandedMap[pid] !== undefined ? !!AG._canvasExpandedMap[pid] : !(mfActive || hasOnnxPack);
+  AG._canvasExpandedMap[pid] = !cur;
+  openProposalArtifact(p);
+}
+
+async function quickLaunchEccFromCanvas() {
+  const p = AG.activeProposal;
+  if (!p) return;
+  const hasBoxes = Array.isArray(p.annotations) && p.annotations.length > 0;
+  if (!hasBoxes) {
+    showToast('当前画布暂无精标框，请先运行 VLM 重标或在画布上框出目标', 4000);
+    return;
+  }
+  const btn = document.getElementById('prop-quick-ecc-btn');
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span><span>启动 ECC 闭环...</span>'; }
+  try {
+    const spec = p.inspection_spec || {};
+    const fd = new FormData();
+    fd.append('model_code', p.model_code);
+    fd.append('mode', 'detection');
+    fd.append('labels', (spec.target_labels || []).join('、'));
+    fd.append('proposal_id', String(p.id));
+    fd.append('pilot_first', 'false');
+    fd.append('annotation_engine', 'ecc_transfer');
+    fd.append('board_crop_mode', spec.board_crop_mode || 'none');
+    fd.append('epochs', '50');
+    fd.append('image_size', '640');
+    const job = await api('/api/maskflow/jobs', { method: 'POST', body: fd });
+    showToast(`已一键启动 ECC 迁移闭环 #${job.id}，后台自动训练并在达标后回传成包`, 4500);
+    AG._canvasExpandedMap[p.id] = false;
+    await openProposalArtifact(p.id);
+    refreshAll();
+  } catch (e) {
+    showToast(e.message, 4500);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '一键 ECC 迁移训练'; }
   }
 }
 
@@ -3647,15 +3891,240 @@ async function deleteFactoryMemory(id) {
   } catch (e) { showToast(e.message, 3500); }
 }
 
+// =========================================================================
+// /xx SLASH COMMAND PALETTE & DIRECT MEDIA UPLOAD IN AI CHAT COMPOSER
+// =========================================================================
+const AG_SLASH_CMDS = [
+  { cmd: '/闭环', desc: '规程 -> VLM 单板精标 -> ECC/SAM3 自动训练成包全闭环', tag: '全自动', mode: 'send_or_fill', fill: '/闭环 ' },
+  { cmd: '/新料号', desc: '上传样图或视频，直接创建新场景方案并自动规划', tag: '上传', mode: 'upload' },
+  { cmd: '/规程', desc: '制定或更新当前提案的检验规程与标注任务单', tag: '规程', mode: 'fill', fill: '/规程 ' },
+  { cmd: '/vlm标图', desc: '按检验规程触发 VLM 单板精标第 1 张并刷新画布', tag: '标图', mode: 'send' },
+  { cmd: '/ecc训练', desc: '复用画布框走 ECC 刚体迁移 + 20% 缺件负样本送训 YOLO11', tag: '深度', mode: 'send' },
+  { cmd: '/sam3试标', desc: 'SAM3 1 张试标校准（适用于散件、表面划痕与异物）', tag: '深度', mode: 'send' },
+  { cmd: '/良率', desc: '全厂与各料号良率对比分析并生成可视化图表', tag: '质量', mode: 'send' },
+  { cmd: '/判图', desc: '调取最新 NG 抓拍图，视觉判别真不良还是算法误判', tag: '视觉', mode: 'send' },
+  { cmd: '/调优', desc: '诊断最低良率料号并生成三维防漏检守护调优提案', tag: '调优', mode: 'send' },
+  { cmd: '/状态', desc: '汇总在线工位算法包、待审提案与深度学习任务进度', tag: '看板', mode: 'send' },
+  { cmd: '/清空', desc: '清空当前对话，开启全新空白会话', tag: '会话', mode: 'clear' },
+];
+let agSlashOpen = false;
+let agSlashItems = [];
+let agSlashIdx = 0;
+
+function closeSlashMenu() {
+  agSlashOpen = false;
+  const menu = document.getElementById('ag-slash-menu');
+  if (menu) menu.classList.remove('open');
+}
+
+function renderSlashMenu(filterText = '') {
+  const menu = document.getElementById('ag-slash-menu');
+  const listEl = document.getElementById('ag-slash-list');
+  if (!menu || !listEl) return;
+  const q = (filterText || '').trim().toLowerCase();
+  agSlashItems = AG_SLASH_CMDS.filter(it => !q || it.cmd.toLowerCase().includes(q) || it.desc.toLowerCase().includes(q) || it.tag.toLowerCase().includes(q));
+  if (!agSlashItems.length) {
+    closeSlashMenu();
+    return;
+  }
+  agSlashIdx = Math.max(0, Math.min(agSlashIdx, agSlashItems.length - 1));
+  listEl.innerHTML = agSlashItems.map((it, idx) => `
+    <button type="button" class="ag-slash-item ${idx === agSlashIdx ? 'active' : ''}" role="option"
+            onmouseenter="agSlashIdx=${idx};this.parentElement.querySelectorAll('.ag-slash-item').forEach((n,i)=>n.classList.toggle('active',i===${idx}))"
+            onmousedown="event.preventDefault();pickSlashCmd(${idx})">
+      <span class="ag-slash-cmd">${escHtml(it.cmd)}</span>
+      <span class="ag-slash-desc">${escHtml(it.desc)}</span>
+      <span class="ag-slash-tag">${escHtml(it.tag)}</span>
+    </button>`).join('');
+  menu.classList.add('open');
+  agSlashOpen = true;
+}
+
+function toggleSlashMenuFromBtn() {
+  const inp = document.getElementById('ag-input');
+  if (agSlashOpen) {
+    closeSlashMenu();
+    return;
+  }
+  agSlashIdx = 0;
+  renderSlashMenu('');
+  if (inp) inp.focus();
+}
+
+function pickSlashCmd(idx) {
+  const item = agSlashItems[idx];
+  closeSlashMenu();
+  if (!item) return;
+  const inp = document.getElementById('ag-input');
+  if (item.mode === 'clear') {
+    if (inp) { inp.value = ''; autoGrowAgInput(inp); }
+    agNewSession();
+    return;
+  }
+  if (item.mode === 'upload') {
+    if (inp) { inp.value = ''; autoGrowAgInput(inp); }
+    document.getElementById('ag-chat-file')?.click();
+    return;
+  }
+  if (item.mode === 'fill') {
+    if (inp) { inp.value = item.fill || (item.cmd + ' '); autoGrowAgInput(inp); inp.focus(); }
+    return;
+  }
+  if (item.mode === 'send_or_fill') {
+    if (AG.activeProposal) {
+      if (inp) { inp.value = ''; autoGrowAgInput(inp); }
+      agSend(item.cmd);
+    } else if (inp) {
+      inp.value = item.fill || (item.cmd + ' ');
+      autoGrowAgInput(inp);
+      inp.focus();
+      showToast('提示：先点击「+ 样图/视频」上传素材或选中右侧提案，再发送 /闭环', 4000);
+    }
+    return;
+  }
+  if (inp) { inp.value = ''; autoGrowAgInput(inp); }
+  agSend(item.cmd);
+}
+
+function onAgInputChange(el) {
+  autoGrowAgInput(el);
+  const val = el.value || '';
+  if (val.startsWith('/') && !val.includes('\n') && !val.includes(' ')) {
+    agSlashIdx = 0;
+    renderSlashMenu(val);
+  } else if (agSlashOpen) {
+    closeSlashMenu();
+  }
+}
+
 function autoGrowAgInput(el) {
   el.style.height = 'auto';
-  el.style.height = Math.min(160, Math.max(44, el.scrollHeight)) + 'px';
+  el.style.height = Math.min(160, Math.max(42, el.scrollHeight)) + 'px';
 }
 
 function onAgKeyDown(e) {
+  if (agSlashOpen) {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      agSlashIdx = (agSlashIdx + 1) % Math.max(1, agSlashItems.length);
+      renderSlashMenu((document.getElementById('ag-input')?.value || '').startsWith('/') ? document.getElementById('ag-input').value : '');
+      return;
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      agSlashIdx = (agSlashIdx - 1 + agSlashItems.length) % Math.max(1, agSlashItems.length);
+      renderSlashMenu((document.getElementById('ag-input')?.value || '').startsWith('/') ? document.getElementById('ag-input').value : '');
+      return;
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeSlashMenu();
+      return;
+    }
+    if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+      e.preventDefault();
+      pickSlashCmd(agSlashIdx);
+      return;
+    }
+  }
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
     agSend();
+  }
+}
+
+function _inferCodeFromFilename(name) {
+  const stem = String(name || '').replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').toUpperCase();
+  if (!stem || /^VIDEO_\d+/.test(stem) || /^MEDIA_\d+/.test(stem)) {
+    return `SKU-${String(Date.now()).slice(-4)}`;
+  }
+  return stem.slice(0, 18);
+}
+
+function stageAgChatFile(file) {
+  if (!file) return;
+  AG.pendingFile = file;
+  AG.pendingFileCode = _inferCodeFromFilename(file.name);
+  renderAgFileAttach();
+  const inp = document.getElementById('ag-input');
+  if (inp) {
+    if (!inp.value.trim()) inp.placeholder = '一句话说明检测要求（例如：检三块板接插件漏装和错插），回车直接规划...';
+    inp.focus();
+  }
+}
+
+function onAgChatFilePicked(input) {
+  const f = input.files && input.files[0];
+  input.value = '';
+  if (f) stageAgChatFile(f);
+}
+
+function onAgComposerDragOver(e) {
+  e.preventDefault();
+  document.getElementById('ag-composer-box')?.classList.add('drag-over');
+}
+
+function onAgComposerDragLeave(e) {
+  if (e.currentTarget.contains(e.relatedTarget)) return;
+  document.getElementById('ag-composer-box')?.classList.remove('drag-over');
+}
+
+function onAgComposerDrop(e) {
+  e.preventDefault();
+  document.getElementById('ag-composer-box')?.classList.remove('drag-over');
+  const f = e.dataTransfer?.files?.[0];
+  if (f) stageAgChatFile(f);
+}
+
+function clearAgPendingFile() {
+  AG.pendingFile = null;
+  AG.pendingFileCode = '';
+  renderAgFileAttach();
+  const inp = document.getElementById('ag-input');
+  if (inp) inp.placeholder = '输入 / 唤出快捷指令，拖入样图/视频建新料号，或直接对话调优...';
+}
+
+function renderAgFileAttach() {
+  const el = document.getElementById('ag-file-attach');
+  if (!el) return;
+  if (!AG.pendingFile) {
+    el.style.display = 'none';
+    el.innerHTML = '';
+    return;
+  }
+  const szMb = (AG.pendingFile.size / (1024 * 1024)).toFixed(2);
+  el.style.display = 'flex';
+  el.innerHTML = `
+    <span class="tag tag-pass">待建新料号素材</span>
+    <span style="font-size:12px;color:var(--text);font-weight:500;max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escHtml(AG.pendingFile.name)}">${escHtml(AG.pendingFile.name)} (${szMb}MB)</span>
+    <input id="ag-file-code" value="${escHtml(AG.pendingFileCode)}" oninput="AG.pendingFileCode=this.value" placeholder="料号编码" style="width:120px;padding:3px 7px;font-size:11.5px;" />
+    <button type="button" class="cl-icon-btn" style="margin-left:auto;padding:3px 7px;font-size:11.5px;" onclick="clearAgPendingFile()">移除</button>`;
+}
+
+async function submitAgChatFileIntake(intentText) {
+  const file = AG.pendingFile;
+  if (!file) return;
+  const code = (document.getElementById('ag-file-code')?.value || AG.pendingFileCode || _inferCodeFromFilename(file.name)).trim().toUpperCase();
+  const fd = new FormData();
+  fd.append('model_code', code);
+  fd.append('intent', intentText || '');
+  fd.append('trigger_source', 'ai_chat_upload');
+  fd.append('session_id', AG.curSessionId || '');
+  fd.append('file', file);
+  clearAgPendingFile();
+  showToast(`正在上传 ${file.name} 并执行 S0 素材体检与 AI 规划...`, 3500);
+  try {
+    const r = await api('/api/intake/submit', { method: 'POST', body: fd });
+    if (!r.ok && r.status === 'rejected_media') {
+      showToast(`素材体检未通过：${r.reject_reason}`, 5000);
+      return;
+    }
+    showToast(`提案 #${r.proposal_id} (${r.model_code}) 已创建，右侧面板实时追踪闭环进度`, 4000);
+    await refreshAll();
+    if (r.session_id) await agSelectSession(r.session_id);
+    if (r.proposal_id) await openProposalArtifact(r.proposal_id);
+  } catch (e) {
+    showToast(`上传规划失败：${e.message}`, 4500);
   }
 }
 
@@ -4015,9 +4484,26 @@ function agStop() {
 
 async function agSend(preset='') {
   if (AG.streaming) return;
+  closeSlashMenu();
   const inp = document.getElementById('ag-input');
   const prompt = (preset || inp.value).trim();
+  if (!preset && AG.pendingFile) {
+    inp.value = '';
+    autoGrowAgInput(inp);
+    await submitAgChatFileIntake(prompt);
+    return;
+  }
   if (!prompt) return;
+  if (prompt === '/清空') {
+    if (!preset) { inp.value = ''; autoGrowAgInput(inp); }
+    agNewSession();
+    return;
+  }
+  if (prompt === '/新料号') {
+    if (!preset) { inp.value = ''; autoGrowAgInput(inp); }
+    document.getElementById('ag-chat-file')?.click();
+    return;
+  }
   if (!preset) {
     inp.value = '';
     autoGrowAgInput(inp);

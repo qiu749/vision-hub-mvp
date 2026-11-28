@@ -94,7 +94,7 @@
   .dot-off { background: var(--red); }
 
   /* MAIN VIEWS */
-  main { flex: 1; padding: 16px 20px 28px; max-width: 1600px; width: 100%; margin: 0 auto; }
+  main { flex: 1; padding: 12px 18px 20px; max-width: 1600px; width: 100%; margin: 0 auto; }
   .tab-view { display: none; }
   .tab-view.active { display: block; animation: viewIn .2s var(--ease-spring); }
 
@@ -160,7 +160,7 @@
   .vp-legend { display: flex; gap: 10px; }
   .lg-dot { display: inline-block; width: 7px; height: 7px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
   .vp-canvas {
-    height: 290px; background: #04070d; border-radius: 8px; border: 1px solid var(--border);
+    height: 266px; background: #04070d; border-radius: 8px; border: 1px solid var(--border);
     display: flex; align-items: center; justify-content: center; overflow: hidden;
   }
   .stations-grid.single .vp-canvas { height: 420px; }
@@ -172,10 +172,21 @@
   /* CLEAN OPERATOR CONTROL BAR */
   .op-bar {
     background: var(--input); border: 1px solid var(--border); border-radius: 8px;
-    padding: 10px 12px; display: flex; flex-direction: column; gap: 9px;
+    padding: 9px 11px; display: flex; flex-direction: column; gap: 8px;
   }
-  .op-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-  .op-row select, .op-row input[type="text"], .op-row input:not([type]) { flex: 1; min-width: 110px; }
+  .op-row { display: flex; gap: 8px; align-items: center; flex-wrap: nowrap; min-width: 0; }
+  .op-row select, .op-row input[type="text"], .op-row input:not([type]) {
+    flex: 1; min-width: 0; height: 32px; line-height: 1.25;
+  }
+  .op-row select.src-sel { flex: 0 0 116px; min-width: 116px; max-width: 116px; }
+  .op-row select.speed-sel {
+    flex: 0 0 74px; min-width: 74px; max-width: 74px; width: 74px;
+    padding: 0 22px 0 9px; white-space: nowrap;
+    appearance: none; -webkit-appearance: none;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+    background-repeat: no-repeat; background-position: right 7px center;
+  }
+  .op-row .chk { flex-shrink: 0; height: 32px; }
 
   .fp-bar {
     display: none; align-items: center; gap: 8px; flex-wrap: wrap;
@@ -489,19 +500,19 @@ function buildDetectDOM() {
       <!-- CLEAN 2-ROW OPERATOR FOOTER (zero camera config clutter!) -->
       <div class="op-bar">
         <div class="op-row">
-          <select id="src-sel-${sid}" style="max-width:130px;" onchange="onSrcChange('${sid}', this.value)">
+          <select id="src-sel-${sid}" class="src-sel" onchange="onSrcChange('${sid}', this.value)">
             <option value="desktop" selected>桌面样本</option>
             <option value="hikvision">海康相机流</option>
             <option value="upload">上传图/视频</option>
             <option value="camera">本机摄像头</option>
           </select>
-          <select id="desk-vid-${sid}" style="flex:2;"></select>
-          <input type="file" id="up-vid-${sid}" accept=".mp4,.avi,.mov,.png,.jpg,.jpeg" style="display:none;flex:2;" />
-          <span id="hik-badge-${sid}" style="display:none;font-size:11.5px;color:var(--text-2);flex:2;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">已绑定相机流</span>
+          <select id="desk-vid-${sid}" style="flex:1;"></select>
+          <input type="file" id="up-vid-${sid}" accept=".mp4,.avi,.mov,.png,.jpg,.jpeg" style="display:none;flex:1;" />
+          <span id="hik-badge-${sid}" style="display:none;font-size:11.5px;color:var(--text-2);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">已绑定相机流</span>
         </div>
         <div class="op-row">
           <input id="sn-${sid}" placeholder="产品 SN（留空自动生成）" />
-          <select id="play-speed-${sid}" style="max-width:96px;">
+          <select id="play-speed-${sid}" class="speed-sel">
             <option value="1.0">1.0x</option>
             <option value="1.5" selected>1.5x</option>
             <option value="0.5">0.5x</option>
@@ -585,7 +596,7 @@ function onSrcChange(sid, val) {
   document.getElementById(`desk-vid-${sid}`).style.display = val === 'desktop' ? 'block' : 'none';
   document.getElementById(`up-vid-${sid}`).style.display = val === 'upload' ? 'block' : 'none';
   document.getElementById(`hik-badge-${sid}`).style.display = val === 'hikvision' ? 'block' : 'none';
-  document.getElementById(`play-speed-${sid}`).style.display = val === 'desktop' && !ST[sid].singleFrame ? 'block' : 'none';
+  document.getElementById(`play-speed-${sid}`).style.display = val === 'desktop' && !ST[sid].singleFrame ? '' : 'none';
   updateHikBadge(sid);
 }
 
@@ -1192,7 +1203,7 @@ async function pollStatus() {
         document.getElementById(`m-step-label-${sid}`).textContent = countMode ? '元件' : '步进';
         document.getElementById(`m-ang-label-${sid}`).textContent = countMode ? '推理' : '摆正';
         document.getElementById(`vp-legend-${sid}`).style.display = s.scene_type === 'led_marquee' ? '' : 'none';
-        document.getElementById(`play-speed-${sid}`).style.display = ST[sid].mode === 'desktop' && !ST[sid].singleFrame ? 'block' : 'none';
+        document.getElementById(`play-speed-${sid}`).style.display = ST[sid].mode === 'desktop' && !ST[sid].singleFrame ? '' : 'none';
         if (ST[sid].lastPackId !== null && ST[sid].lastPackId !== s.loaded_pack_id) {
           toast(`${sid} 已热切换算法: ${s.manifest.model_code} ${s.manifest.version}`);
         }

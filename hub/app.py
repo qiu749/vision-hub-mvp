@@ -2018,11 +2018,12 @@ async def api_intake_submit(
     forced_scene: str = Form(""),
     trigger_source: str = Form("hub_intake"),
     desktop_filename: str = Form(""),
+    session_id: str = Form(""),
     use_vlm: bool = Form(True),
     sync_run: bool = Form(False),
     file: Optional[UploadFile] = File(None),
 ):
-    """Unified Intent-to-Pack entry point (video or static photo from 8089 Edge or 8088 Hub)."""
+    """Unified Intent-to-Pack entry point (video or static photo from 8089 Edge, 8088 Hub Wizard, or AI Chat Composer)."""
     code = (model_code or f"NEW-{int(time.time()) % 10000}").strip().upper()
     dst = ""
     if file and file.filename:
@@ -2049,6 +2050,7 @@ async def api_intake_submit(
         trigger_source=trigger_source,
         use_vlm=use_vlm,
         sync_run=sync_run,
+        session_id=session_id.strip(),
     )
     return res
 

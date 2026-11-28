@@ -401,11 +401,17 @@ def _draft_verify_and_self_fix(
     ov_rel = best_state["matrix"][0]["overview_rel"] if best_state["matrix"] else best_state["prev_rel"]
 
     conn = db.get_conn()
+    existing_spec = conn.execute("SELECT inspection_spec_json FROM ai_proposals WHERE id=?", (proposal_id,)).fetchone()
+    spec_json_val = (existing_spec["inspection_spec_json"] if existing_spec else "") or ""
+    if not spec_json_val and scene_type in ("terminal_wiring", "surface_defect"):
+        from hub.services import inspection_spec as ispec_mod
+        compiled = ispec_mod.compile_inspection_spec(intent or "", scene_type=scene_type, annotations=final_boxes)
+        spec_json_val = json.dumps(compiled, ensure_ascii=False)
     conn.execute(
         """UPDATE ai_proposals
            SET scene_type=?, draft_zip_path=?, plugin_code=?, after_params_json=?,
                matrix_json=?, annotations_json=?, guard_passed=?, overview_rel=?,
-               status='pending', updated_at=?
+               inspection_spec_json=?, status='pending', updated_at=?
            WHERE id=?""",
         (
             scene_type,
@@ -416,6 +422,7 @@ def _draft_verify_and_self_fix(
             json.dumps(final_boxes, ensure_ascii=False),
             1 if best_state["guard_ok"] else 0,
             ov_rel,
+            spec_json_val,
             db.now_str(),
             proposal_id,
         ),
@@ -564,10 +571,11 @@ def submit_intake(
     trigger_source: str = "hub_intake",
     use_vlm: bool = True,
     sync_run: bool = False,
+    session_id: str = "",
 ) -> dict:
     """
-    Unified Intent-to-Pack entry point (called by both Edge 8089 and Hub 8088).
-    Runs S0 deterministic quality gate synchronously (<1s); if clean, creates a unified Proposal + Session
+    Unified Intent-to-Pack entry point (called by Edge 8089, Hub 8088 Wizard, and AI Chat Composer).
+    Runs S0 deterministic quality gate synchronously (<1s); if clean, creates/reuses Session + Proposal
     and enqueues S1->S5 in the bounded background worker (or runs synchronously for tests).
     """
     code = (model_code or f"MODEL-{int(time.time()) % 10000}").strip().upper()
@@ -595,9 +603,11 @@ def submit_intake(
     conn.commit()
     conn.close()
 
-    # Create linked Agent Session so the user sees live progress & can converse directly on this proposal
+    # Reuse active Agent Session when uploaded from AI Chat, or create a fresh linked session
     from hub import quality_agent
-    sess = quality_agent.create_session(title=f"[规划] {code} · {(intent or '新场景建包')[:14]}", kernel="claude_code")
+    sess = quality_agent.get_session_detail(session_id) if session_id else None
+    if not sess:
+        sess = quality_agent.create_session(title=f"[规划] {code} · {(intent or '新场景建包')[:14]}", kernel="claude_code")
     quality_agent._save_message(
         session_id=sess["id"],
         role="user",
