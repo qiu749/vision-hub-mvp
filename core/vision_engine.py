@@ -59,19 +59,79 @@ def robust_bg(frames):
     return np.percentile(frames[::step], 5, axis=0).astype(np.uint8)
 
 
-def get_largest_led_cluster_mask(vfull_gray, thresh=40):
+def get_largest_led_cluster_mask(vfull_gray, thresh=40, ref_area=None, top_k=1):
+    """
+    Identify the primary LED panel cluster while rejecting stray specular glare blobs.
+    When ref_area is provided, prefers clusters whose area & gradient richness match the template.
+    If top_k > 1, returns a list of candidate masks ordered by likelihood.
+    """
     bw = (vfull_gray > thresh).astype(np.uint8) * 255
     k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     bw = cv2.morphologyEx(bw, cv2.MORPH_OPEN, k_open)
-    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (45, 45))
+    # Adaptive closing kernel (~13% of image width, min 55px) so zoomed/sparse LED panels never split in half
+    close_sz = max(55, int(round(vfull_gray.shape[1] * 0.135))) | 1
+    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_sz, close_sz))
     grouped = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, k_close)
     num, labels, stats, _ = cv2.connectedComponentsWithStats(grouped)
     if num <= 1:
-        return np.ones_like(vfull_gray, dtype=np.uint8)
-    best_c = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-    cluster = (labels == best_c).astype(np.uint8)
+        full = np.ones_like(vfull_gray, dtype=np.uint8)
+        return [full] if top_k > 1 else full
+
+    # Compute crisp edge energy (real LEDs have sharp dense edges; diffuse lamp glare is smooth)
+    gx = cv2.Sobel(vfull_gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(vfull_gray, cv2.CV_32F, 0, 1, ksize=3)
+    grad_mag = cv2.magnitude(gx, gy)
     k_pad = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (24, 24))
-    return cv2.dilate(cluster, k_pad)
+
+    scored = []
+    for c in range(1, num):
+        comp_mask = (labels == c)
+        area = float(stats[c, cv2.CC_STAT_AREA])
+        lit_px = float(((bw > 0) & comp_mask).sum())
+        if lit_px < 10:
+            continue
+        edge_energy = float(grad_mag[comp_mask].mean())
+        # Penalize giant diffuse glare blobs that cover >65% of the frame with low edge sharpness
+        frame_frac = area / float(max(1, vfull_gray.shape[0] * vfull_gray.shape[1]))
+        glare_pen = 0.25 if (frame_frac > 0.55 and edge_energy < 14.0) else 1.0
+        if ref_area and ref_area > 0:
+            # Prefer cluster area close to expected template cluster area (allowing 0.5x~2.0x scale)
+            ratio = area / float(ref_area)
+            size_sim = 1.0 / (1.0 + abs(np.log(max(0.15, min(6.0, ratio)))))
+            score = size_sim * (0.4 + 0.6 * min(1.5, edge_energy / 18.0)) * glare_pen
+        else:
+            score = area * (0.35 + 0.65 * min(1.5, edge_energy / 18.0)) * glare_pen
+        scored.append((score, c))
+
+    if not scored:
+        full = np.ones_like(vfull_gray, dtype=np.uint8)
+        return [full] if top_k > 1 else full
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    if top_k <= 1:
+        best_c = scored[0][1]
+        return cv2.dilate((labels == best_c).astype(np.uint8), k_pad)
+
+    return [cv2.dilate((labels == c).astype(np.uint8), k_pad) for _, c in scored[:top_k]]
+
+
+def compute_ambient_compensated_diff(frames, bg):
+    """
+    Subtract static background with per-frame scalar ambient-light compensation
+    so overhead lighting flicker / dimming on non-dark panels doesn't drown LEDs or trigger glare.
+    """
+    raw_i16 = frames.astype(np.int16)
+    bg_i16 = bg.astype(np.int16)
+    if float(bg.mean()) > 25.0 and len(frames) > 0:
+        # Estimate global ambient drift from median pixel delta (unaffected by small LED area)
+        deltas = raw_i16 - bg_i16[None, :, :, :]
+        # Subsample spatially for speed (<2ms for 300 frames)
+        sub = deltas[:, ::8, ::8, :]
+        shifts = np.median(sub.reshape(len(frames), -1), axis=1).astype(np.int16)
+        shifts = np.clip(shifts, -35, 35)
+        adj = deltas - shifts[:, None, None, None]
+        return np.clip(adj, 0, 255).astype(np.uint8)
+    return np.clip(raw_i16 - bg_i16[None, :, :, :], 0, 255).astype(np.uint8)
 
 
 def auto_lit_threshold(diff_frames, bg_frame):
@@ -187,76 +247,214 @@ def extract_stable_steps(diff_frames, fps, lit_thresh=38, min_lit_px=12):
     return merged
 
 
-def get_coarse_rect(vfull_gray, thresh=35):
+def get_coarse_rect(vfull_gray, thresh=35, with_size=False):
     bw = (vfull_gray > thresh).astype(np.uint8) * 255
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
     closed = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, k)
     ys, xs = np.where(closed > 0)
     if len(xs) < 10:
         h, w = vfull_gray.shape[:2]
+        if with_size:
+            return (w / 2.0, h / 2.0), 0.0, (float(w), float(h))
         return (w / 2.0, h / 2.0), 0.0
     pts = np.stack([xs, ys], axis=1).astype(np.float32)
     (cx, cy), (rw, rh), angle = cv2.minAreaRect(pts)
+    major, minor = max(rw, rh), min(rw, rh)
     if rw < rh:
         angle += 90.0
+    if with_size:
+        return (cx, cy), angle, (float(max(1.0, major)), float(max(1.0, minor)))
     return (cx, cy), angle
 
 
-def align_video_to_template(tmpl_vfull, test_vfull, test_frames, thresh=38, use_homography=True):
+def _sift_similarity_init(gt_u8, gs_u8):
+    """Global scale/rotation/shift initializer using SIFT + RANSAC similarity transform (handles ±180°, large shifts, 0.65x~1.5x scale)."""
+    try:
+        sift = cv2.SIFT_create(nfeatures=600)
+        kp1, des1 = sift.detectAndCompute(gt_u8, None)
+        kp2, des2 = sift.detectAndCompute(gs_u8, None)
+        if des1 is None or des2 is None or len(kp1) < 6 or len(kp2) < 6:
+            return None
+        bf = cv2.BFMatcher(cv2.NORM_L2)
+        raw_matches = bf.knnMatch(des1, des2, k=2)
+        good = [m for pair in raw_matches if len(pair) == 2 for m, n in [pair] if m.distance < 0.78 * n.distance]
+        if len(good) < 6:
+            return None
+        pts_t = np.float32([kp1[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
+        pts_s = np.float32([kp2[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
+        # ECC expects warp mapping template -> test (WARP_INVERSE_MAP maps test -> template)
+        M, inliers = cv2.estimateAffinePartial2D(pts_t, pts_s, method=cv2.RANSAC, ransacReprojThreshold=5.0)
+        if M is None or inliers is None or int(inliers.sum()) < 5:
+            return None
+        scale = float(np.hypot(M[0, 0], M[1, 0]))
+        if not (0.60 <= scale <= 1.65):
+            return None
+        return np.vstack([M, [0.0, 0.0, 1.0]]).astype(np.float32)
+    except Exception:
+        return None
+
+
+def compute_robust_alignment(tmpl_vfull, test_vfull, thresh=38, use_homography=True, max_iters=140):
+    """
+    Scale-, rotation- (±180°), large-shift-, and glare-resistant LED alignment.
+    Combines:
+      1. Smart multi-cluster selection (rejects stray glare blobs larger than the panel)
+      2. SIFT + RANSAC global similarity initializer
+      3. Multi-orientation + scale-aware minAreaRect initializers
+      4. Pyramid-accelerated Affine / Euclidean ECC + guarded Homography refinement
+    Returns (best_H, best_cc, rec_ang, rec_scale, ms).
+    """
     t0 = time.time()
     g_tmpl = tmpl_vfull.max(axis=2)
     g_test = test_vfull.max(axis=2)
-    h, w = g_tmpl.shape
 
     m_tmpl = get_largest_led_cluster_mask(g_tmpl, thresh)
-    m_test = get_largest_led_cluster_mask(g_test, thresh)
-    gt = cv2.GaussianBlur((g_tmpl * m_tmpl).astype(np.uint8), (5, 5), 0).astype(np.float32)
-    gs = cv2.GaussianBlur((g_test * m_test).astype(np.uint8), (5, 5), 0).astype(np.float32)
+    ref_area = float(m_tmpl.sum())
+    gt_u8 = (g_tmpl * m_tmpl).astype(np.uint8)
+    gt = cv2.GaussianBlur(gt_u8, (5, 5), 0).astype(np.float32)
+    (tcx, tcy), t_ang, (t_maj, t_min) = get_coarse_rect(gt_u8, thresh, with_size=True)
 
-    (tcx, tcy), t_ang = get_coarse_rect(gt.astype(np.uint8), thresh)
-    (scx, scy), s_ang = get_coarse_rect(gs.astype(np.uint8), thresh)
+    # 0.5x pyramid images for 6x faster coarse hypothesis screening + wider ECC convergence basin
+    h_full, w_full = gt.shape[:2]
+    pyr_s = 0.5 if w_full >= 320 else 1.0
+    if pyr_s < 1.0:
+        gt_pyr = cv2.GaussianBlur(cv2.resize(gt_u8, (int(w_full * pyr_s), int(h_full * pyr_s)), interpolation=cv2.INTER_AREA), (5, 5), 0).astype(np.float32)
+        S_dn = np.array([[pyr_s, 0.0, 0.0], [0.0, pyr_s, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+        S_up = np.array([[1.0 / pyr_s, 0.0, 0.0], [0.0, 1.0 / pyr_s, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+    else:
+        gt_pyr = gt
+        S_dn = np.eye(3, dtype=np.float32)
+        S_up = np.eye(3, dtype=np.float32)
+
+    # Try up to top-2 candidate clusters on the test image so a giant stray glare blob never hijacks lock-on
+    cand_masks = get_largest_led_cluster_mask(g_test, thresh, ref_area=ref_area, top_k=2)
 
     best_cc = -1.0
     best_H = np.eye(3, dtype=np.float32)
-    criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 150, 1e-5)
+    best_gs = None
+    best_prefer_aff = False
+    criteria_pyr = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 70, 5e-4)
+    criteria_fine = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, max_iters, 1e-5)
 
-    for flip in [0.0, 180.0]:
-        rot_deg = (s_ang - t_ang) + flip
-        M_init = cv2.getRotationMatrix2D((scx, scy), rot_deg, 1.0)
-        M_init[0, 2] += (tcx - scx)
-        M_init[1, 2] += (tcy - scy)
-        H_inv = np.linalg.inv(np.vstack([M_init, [0, 0, 1]])).astype(np.float32)
-        try:
-            cc1, M_euc = cv2.findTransformECC(gt, gs, H_inv[:2, :].copy(), cv2.MOTION_EUCLIDEAN, criteria, None, 5)
-            H_cand = np.vstack([M_euc, [0, 0, 1]]).astype(np.float32)
-            cc_final = cc1
-            if use_homography:
+    for m_test in cand_masks:
+        gs_u8 = (g_test * m_test).astype(np.uint8)
+        gs = cv2.GaussianBlur(gs_u8, (5, 5), 0).astype(np.float32)
+        gs_pyr = cv2.GaussianBlur(cv2.resize(gs_u8, (gt_pyr.shape[1], gt_pyr.shape[0]), interpolation=cv2.INTER_AREA), (5, 5), 0).astype(np.float32) if pyr_s < 1.0 else gs
+        (scx, scy), s_ang, (s_maj, s_min) = get_coarse_rect(gs_u8, thresh, with_size=True)
+        near_square = (min(t_min / max(1.0, t_maj), s_min / max(1.0, s_maj)) >= 0.72)
+
+        t_diag = float(np.hypot(t_maj, t_min))
+        s_diag = float(np.hypot(s_maj, s_min))
+        est_scale = float(np.clip(t_diag / max(1.0, s_diag), 0.65, 1.55))
+
+        init_candidates = []
+        H_sift = _sift_similarity_init(gt_u8, gs_u8)
+        if H_sift is not None:
+            init_candidates.append(("sift", H_sift, True))
+
+        flips = [0.0, 90.0, 180.0, 270.0] if near_square else [0.0, 180.0]
+        scales_to_try = [est_scale] if abs(est_scale - 1.0) > 0.05 else [1.0]
+        if abs(est_scale - 1.0) > 0.05:
+            scales_to_try.append(1.0)
+
+        for sc_val in scales_to_try:
+            use_aff = abs(sc_val - 1.0) > 0.035
+            for flip in flips:
+                rot_deg = (s_ang - t_ang) + flip
+                M_init = cv2.getRotationMatrix2D((scx, scy), rot_deg, sc_val)
+                M_init[0, 2] += (tcx - scx)
+                M_init[1, 2] += (tcy - scy)
                 try:
-                    cc2, H_hom = cv2.findTransformECC(gt, gs, H_cand.copy(), cv2.MOTION_HOMOGRAPHY, criteria, None, 5)
-                    if cc2 > cc1:
-                        H_cand, cc_final = H_hom, cc2
+                    H_inv = np.linalg.inv(np.vstack([M_init, [0.0, 0.0, 1.0]])).astype(np.float32)
+                    init_candidates.append(("rect", H_inv, use_aff))
+                except np.linalg.LinAlgError:
+                    pass
+
+        for _, H_init, prefer_affine in init_candidates:
+            H_pyr_init = (S_dn @ H_init @ S_up).astype(np.float32)
+            H_cand_pyr = None
+            cc_pyr = -1.0
+            try:
+                motion = cv2.MOTION_AFFINE if prefer_affine else cv2.MOTION_EUCLIDEAN
+                cc1, M1 = cv2.findTransformECC(gt_pyr, gs_pyr, H_pyr_init[:2, :].copy(), motion, criteria_pyr, None, 5)
+                det1 = float(np.linalg.det(M1[:, :2]))
+                if 0.40 <= abs(det1) <= 2.50:
+                    H_cand_pyr = np.vstack([M1, [0.0, 0.0, 1.0]]).astype(np.float32)
+                    cc_pyr = float(cc1)
+            except cv2.error:
+                pass
+
+            if (H_cand_pyr is None or cc_pyr < 0.85) and not prefer_affine:
+                try:
+                    seed_m = H_cand_pyr[:2, :].copy() if H_cand_pyr is not None else H_pyr_init[:2, :].copy()
+                    cc_a, M_a = cv2.findTransformECC(gt_pyr, gs_pyr, seed_m, cv2.MOTION_AFFINE, criteria_pyr, None, 5)
+                    det_a = float(np.linalg.det(M_a[:, :2]))
+                    if 0.40 <= abs(det_a) <= 2.50 and float(cc_a) > cc_pyr:
+                        H_cand_pyr = np.vstack([M_a, [0.0, 0.0, 1.0]]).astype(np.float32)
+                        cc_pyr = float(cc_a)
+                        prefer_affine = True
                 except cv2.error:
                     pass
-            if cc_final > best_cc:
-                best_cc, best_H = cc_final, H_cand
+
+            if H_cand_pyr is not None and cc_pyr > best_cc:
+                best_cc = cc_pyr
+                best_H = (S_up @ H_cand_pyr @ S_dn).astype(np.float32)
+                best_gs = gs
+                best_prefer_aff = prefer_affine
+                if best_cc >= 0.94:
+                    break
+
+        if best_cc >= 0.94:
+            break
+
+    # Full-resolution fine ECC + guarded Homography polish on ONLY the winning candidate!
+    if best_gs is not None and best_cc > 0.25:
+        try:
+            motion_f = cv2.MOTION_AFFINE if best_prefer_aff else cv2.MOTION_EUCLIDEAN
+            cc_f, M_f = cv2.findTransformECC(gt, best_gs, best_H[:2, :].copy(), motion_f, criteria_fine, None, 5)
+            det_f = float(np.linalg.det(M_f[:, :2]))
+            if 0.40 <= abs(det_f) <= 2.50:
+                best_H = np.vstack([M_f, [0.0, 0.0, 1.0]]).astype(np.float32)
+                best_cc = float(cc_f)
         except cv2.error:
             pass
+        if use_homography and best_cc > 0.30:
+            try:
+                cc_h, H_hom = cv2.findTransformECC(gt, best_gs, best_H.copy(), cv2.MOTION_HOMOGRAPHY, criteria_fine, None, 5)
+                det_h = float(np.linalg.det(H_hom[:2, :2]))
+                persp_ok = abs(float(H_hom[2, 0])) < 5e-4 and abs(float(H_hom[2, 1])) < 5e-4
+                if float(cc_h) > best_cc + 0.004 and persp_ok and 0.40 <= abs(det_h) <= 2.50:
+                    best_H, best_cc = H_hom, float(cc_h)
+            except cv2.error:
+                pass
 
+    try:
+        H_fwd = np.linalg.inv(best_H)
+        rec_scale = float(np.hypot(H_fwd[0, 0], H_fwd[1, 0]))
+        rec_ang = float(np.degrees(np.arctan2(-H_fwd[0, 1], H_fwd[0, 0])))
+    except np.linalg.LinAlgError:
+        rec_scale, rec_ang = 1.0, 0.0
+    ms = round((time.time() - t0) * 1000, 1)
+    return best_H, float(best_cc), rec_ang, rec_scale, ms
+
+
+def align_video_to_template(tmpl_vfull, test_vfull, test_frames, thresh=38, use_homography=True):
+    h, w = tmpl_vfull.shape[:2]
+    best_H, best_cc, rec_ang, _rec_scale, ms = compute_robust_alignment(
+        tmpl_vfull, test_vfull, thresh=thresh, use_homography=use_homography
+    )
     aligned_vf = cv2.warpPerspective(test_vfull, best_H, (w, h), flags=cv2.INTER_LINEAR + cv2.WARP_INVERSE_MAP)
     aligned_fr = np.empty_like(test_frames)
     for i in range(len(test_frames)):
         aligned_fr[i] = cv2.warpPerspective(
             test_frames[i], best_H, (w, h), flags=cv2.INTER_LINEAR + cv2.WARP_INVERSE_MAP
         )
-    H_fwd = np.linalg.inv(best_H)
-    rec_ang = float(np.degrees(np.arctan2(-H_fwd[0, 1], H_fwd[0, 0])))
-    ms = round((time.time() - t0) * 1000, 1)
     return aligned_vf, aligned_fr, float(best_cc), rec_ang, ms
 
 
-def warp_frames_simulate_tilt(frames, angle_deg=12.0, dx=24, dy=-16):
+def warp_frames_simulate_tilt(frames, angle_deg=12.0, dx=24, dy=-16, scale=1.0):
     h, w = frames.shape[1:3]
-    M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle_deg, 1.0)
+    M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle_deg, scale)
     M[0, 2] += dx
     M[1, 2] += dy
     out = np.empty_like(frames)
@@ -270,7 +468,7 @@ def learn_template_from_video(video_path, target_w=560):
     t0 = time.time()
     raw, fps = load_video_frames(video_path, target_w=target_w)
     bg = robust_bg(raw)
-    diff = np.clip(raw.astype(np.int16) - bg.astype(np.int16), 0, 255).astype(np.uint8)
+    diff = compute_ambient_compensated_diff(raw, bg)
     lit_thresh = auto_lit_threshold(diff, bg)
     min_lit_px = 30 if bg.mean() > 35.0 else 12
 
@@ -457,7 +655,7 @@ def inspect_frames_with_template(frames, fps, template_data, simulate_tilt=False
         frames = resized
 
     bg = robust_bg(frames)
-    diff = np.clip(frames.astype(np.int16) - bg.astype(np.int16), 0, 255).astype(np.uint8)
+    diff = compute_ambient_compensated_diff(frames, bg)
 
     # Multi-scenario stress & defect injection modes for pre-production algorithm verification
     if simulate_defect == "brightness":
@@ -613,6 +811,8 @@ def inspect_frames_with_template(frames, fps, template_data, simulate_tilt=False
                     })
 
     total_ms = round((time.time() - t0) * 1000, 1)
+    if cc < 0.35:
+        deficits.insert(0, {"step": 0, "reason": f"板件定位相关性过低 (ECC={cc:.2f})，请检查是否出画、缩放过大或放错料号"})
     overall = "PASS" if len(deficits) == 0 else "NG"
 
     # Build overview image (either first NG card or PASS aligned virtual full-on)

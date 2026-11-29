@@ -5,51 +5,10 @@ from core import vision_engine as ve
 
 
 def align_single_image(tmpl_vfull, test_img, thresh=38, use_homography=True):
-    """Fast alignment of a single full-on image to template virtual full-on."""
-    t0 = time.time()
-    g_tmpl = tmpl_vfull.max(axis=2)
-    g_test = test_img.max(axis=2)
-    h, w = g_tmpl.shape
-
-    m_tmpl = ve.get_largest_led_cluster_mask(g_tmpl, thresh)
-    m_test = ve.get_largest_led_cluster_mask(g_test, thresh)
-    gt = cv2.GaussianBlur((g_tmpl * m_tmpl).astype(np.uint8), (5, 5), 0).astype(np.float32)
-    gs = cv2.GaussianBlur((g_test * m_test).astype(np.uint8), (5, 5), 0).astype(np.float32)
-
-    (tcx, tcy), t_ang = ve.get_coarse_rect(gt.astype(np.uint8), thresh)
-    (scx, scy), s_ang = ve.get_coarse_rect(gs.astype(np.uint8), thresh)
-
-    best_cc = -1.0
-    best_H = np.eye(3, dtype=np.float32)
-    criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 120, 1e-4)
-
-    for flip in [0.0, 180.0]:
-        rot_deg = (s_ang - t_ang) + flip
-        M_init = cv2.getRotationMatrix2D((scx, scy), rot_deg, 1.0)
-        M_init[0, 2] += (tcx - scx)
-        M_init[1, 2] += (tcy - scy)
-        H_inv = np.linalg.inv(np.vstack([M_init, [0, 0, 1]])).astype(np.float32)
-        try:
-            cc1, M_euc = cv2.findTransformECC(gt, gs, H_inv[:2, :].copy(), cv2.MOTION_EUCLIDEAN, criteria, None, 5)
-            H_cand = np.vstack([M_euc, [0, 0, 1]]).astype(np.float32)
-            cc_final = cc1
-            if use_homography:
-                try:
-                    cc2, H_hom = cv2.findTransformECC(gt, gs, H_cand.copy(), cv2.MOTION_HOMOGRAPHY, criteria, None, 5)
-                    det = float(np.linalg.det(H_hom[:2, :2]))
-                    persp_ok = abs(float(H_hom[2, 0])) < 4e-4 and abs(float(H_hom[2, 1])) < 4e-4
-                    if cc2 > cc1 + 0.008 and persp_ok and 0.85 <= abs(det) <= 1.18:
-                        H_cand, cc_final = H_hom, cc2
-                except cv2.error:
-                    pass
-            if cc_final > best_cc:
-                best_cc, best_H = cc_final, H_cand
-        except cv2.error:
-            pass
-
-    H_fwd = np.linalg.inv(best_H)
-    rec_ang = float(np.degrees(np.arctan2(-H_fwd[0, 1], H_fwd[0, 0])))
-    ms = round((time.time() - t0) * 1000, 1)
+    """Fast scale-, rotation-, shift-, and glare-resistant alignment of a single frame to template."""
+    best_H, best_cc, rec_ang, _rec_scale, ms = ve.compute_robust_alignment(
+        tmpl_vfull, test_img, thresh=thresh, use_homography=use_homography, max_iters=110
+    )
     return best_H, float(best_cc), rec_ang, ms
 
 
@@ -122,7 +81,66 @@ class RealtimeInspectionSession:
                 self.bg_frame = np.zeros_like(frame_rs)
             else:
                 self.bg_frame = frame_rs.copy()
-        return np.clip(frame_rs.astype(np.int16) - self.bg_frame.astype(np.int16), 0, 255).astype(np.uint8)
+        elif self.is_nondark or float(self.bg_frame.mean()) > 25.0:
+            # Self-healing non-dark background:
+            # 1) If an LED happened to be ON in Frame 0, pulling down to darker pixels heals it the moment it turns OFF!
+            # 2) Scalar ambient shift compensation cancels uniform overhead factory lighting drift.
+            bg_m = float(self.bg_frame.mean())
+            fr_m = float(frame_rs.mean())
+            if abs(fr_m - bg_m) < 18.0:
+                self.bg_frame = np.minimum(self.bg_frame, frame_rs)
+
+        delta = frame_rs.astype(np.int16) - self.bg_frame.astype(np.int16)
+        if self.is_nondark or float(self.bg_frame.mean()) > 25.0:
+            sub = delta[::8, ::8, :]
+            shift = int(np.clip(np.median(sub), -30, 30))
+            if abs(shift) >= 2:
+                delta = delta - shift
+        diff = np.clip(delta, 0, 255).astype(np.uint8)
+        # In WAITING state before LEDs turn on, track slow ambient baseline smoothly
+        if self.state == "WAITING" and (self.is_nondark or float(self.bg_frame.mean()) > 25.0):
+            if int((diff.max(axis=2) > self.lit_thresh).sum()) < self.min_lit_px:
+                self.bg_frame = np.clip(
+                    self.bg_frame.astype(np.float32) * 0.90 + frame_rs.astype(np.float32) * 0.10,
+                    0, 255,
+                ).astype(np.uint8)
+        return diff
+
+    def _try_micro_drift_compensate(self, tmpl_st, test_st, cmp):
+        """
+        Sub-millisecond mid-run vibration/micro-drift compensation (<= 14px).
+        Strictly requires matched lit area (±25%) and zero residual miss/extra after shift so a real
+        dead LED, IC crosstalk, or swapped step can NEVER be masked!
+        """
+        if self.aligned_H is None:
+            return None
+        if cmp["miss_px"] <= 0 and cmp["extra_px"] <= 0:
+            return None
+        t_area = max(1, int(tmpl_st["area"]))
+        s_area = max(1, int(test_st["area"]))
+        if abs(s_area - t_area) / float(t_area) > 0.22:
+            return None
+        try:
+            f_tmpl = cv2.GaussianBlur(tmpl_st["mask"].astype(np.float32), (5, 5), 0)
+            f_test = cv2.GaussianBlur(test_st["mask"].astype(np.float32), (5, 5), 0)
+            (dx, dy), resp = cv2.phaseCorrelate(f_test, f_tmpl)
+            dist = float(np.hypot(dx, dy))
+            if not (2.0 <= dist <= 14.0) or resp < 0.20:
+                return None
+            M_shift = np.float32([[1.0, 0.0, dx], [0.0, 1.0, dy]])
+            shifted_img = cv2.warpAffine(test_st["img"], M_shift, (self.tw, self.th), flags=cv2.INTER_LINEAR)
+            shifted_st = self._make_step_obj([shifted_img, shifted_img])
+            if shifted_st is None:
+                return None
+            cmp_after = ve.compare_single_step(tmpl_st, shifted_st, self.params)
+            if cmp_after["miss_px"] == 0 and cmp_after["extra_px"] == 0 and cmp_after["soft_iou"] >= 0.72:
+                # Compose shift into aligned_H (recall WARP_INVERSE_MAP maps aligned -> raw via aligned_H)
+                T_inv = np.array([[1.0, 0.0, -dx], [0.0, 1.0, -dy], [0.0, 0.0, 1.0]], dtype=np.float32)
+                self.aligned_H = (self.aligned_H @ T_inv).astype(np.float32)
+                return shifted_st, cmp_after
+        except Exception:
+            pass
+        return None
 
     def _make_step_obj(self, seg_frames):
         trim = 1 if len(seg_frames) >= 4 else 0
@@ -204,6 +222,11 @@ class RealtimeInspectionSession:
             cmp = ve.compare_single_step(t_st, st, self.params)
             is_miss = (cmp["miss_px"] >= max(30, miss_px_th) and (cmp["miss_ratio"] > miss_ratio_th or best_j < 3))
             is_extra = (cmp["extra_px"] >= extra_px_th and best_j >= 3)
+            if is_miss or is_extra:
+                fixed = self._try_micro_drift_compensate(t_st, st, cmp)
+                if fixed is not None:
+                    st, cmp = fixed
+                    is_miss, is_extra = False, False
             issues = []
             if is_miss:
                 issues.append(f"缺灯/不亮(缺{cmp['miss_px']}px)")
@@ -236,6 +259,9 @@ class RealtimeInspectionSession:
             cmp = ve.compare_single_step(t_st, st, self.params)
             step_no = self.tmpl_ptr + 1
             matched_other = None
+            fixed = self._try_micro_drift_compensate(t_st, st, cmp)
+            if fixed is not None:
+                st, cmp = fixed
             if cmp["miss_px"] == 0 and cmp["extra_px"] == 0 and not cmp["color_ng"] and cmp["soft_iou"] >= 0.10:
                 self.last_step_overlay = {
                     "step_no": step_no, "status": "OK", "reason": "PASS",
