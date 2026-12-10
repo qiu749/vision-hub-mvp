@@ -1677,11 +1677,6 @@ async def ws_preview_pack_detect(ws: WebSocket):
 
         await ws.send_json({"type": "status", "msg": "正在汇总判定结果..."})
         final_res = await asyncio.to_thread(session.finalize)
-        plugin_ns = loaded.get("plugin_ns", {})
-        if "post_filter_defects" in plugin_ns:
-            final_res["defects"] = plugin_ns["post_filter_defects"](final_res["defects"], {"manifest": loaded["manifest"]})
-            final_res["ng_count"] = len(final_res["defects"])
-            final_res["overall"] = "PASS" if final_res["ng_count"] == 0 else "NG"
 
         ts = int(time.time() * 1000)
         ov_rel = f"results/VERIFY_{pack['model_code']}_{sc}_{ts}.jpg"

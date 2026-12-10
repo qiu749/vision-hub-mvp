@@ -17,7 +17,6 @@ from core.scenes.base import SceneEngine, BaseInspectionSession, register_scene
 class _LedMarqueeSession(BaseInspectionSession):
     def __init__(self, pack_data: dict, fps: float = 30.0, initial_bg: np.ndarray | None = None):
         self._inner = RealtimeInspectionSession(pack_data, fps=fps, initial_bg=initial_bg)
-        self._pack = pack_data
 
     def process_frame(self, bgr: np.ndarray) -> dict:
         out = self._inner.process_frame(bgr)
@@ -26,14 +25,6 @@ class _LedMarqueeSession(BaseInspectionSession):
 
     def finalize(self) -> dict:
         res = self._inner.finalize()
-        plugin_ns = self._pack.get("plugin_ns", {})
-        if "post_filter_defects" in plugin_ns:
-            try:
-                res["defects"] = plugin_ns["post_filter_defects"](res["defects"], {"manifest": self._pack["manifest"]})
-                res["ng_count"] = len(res["defects"])
-                res["overall"] = "PASS" if res["ng_count"] == 0 else "NG"
-            except Exception:
-                pass
         res["metrics"] = {
             "checked_steps": res.get("checked_steps", 0),
             "angle_deg": res.get("angle_deg", 0.0),

@@ -7,6 +7,7 @@ import numpy as np
 
 from core import vision_engine as ve
 from core.realtime_inspector import RealtimeInspectionSession
+from core.scenes import get_scene
 
 
 def _make_synthetic_marquee_frames(
@@ -142,6 +143,64 @@ class MarqueeRobustnessTests(unittest.TestCase):
         nondark_sess._compute_diff(self.nondark_frames[0])
         healed_diff = nondark_sess._compute_diff(self.nondark_frames[4])
         self.assertGreater(int((healed_diff.max(axis=2) > self.nondark_tmpl["params"]["lit_thresh"]).sum()), 1200)
+
+    def test_realtime_finalizes_the_last_segment_before_checking_coverage(self):
+        for frame_count, live_step, final_step in (
+            (8, 0, 0),    # Just locked, no segment with enough frames yet
+            (24, 2, 3),   # Step 3 has two frames and is judged at EOF
+            (47, 5, 5),   # One frame of step 6 is insufficient
+            (48, 5, 6),   # Two frames of step 6 complete the cycle at EOF
+            (54, 6, 6),   # Full normal recording
+        ):
+            with self.subTest(frame_count=frame_count):
+                sess = RealtimeInspectionSession(self.dark_tmpl, fps=30.0)
+                for frame in self.dark_frames[:frame_count]:
+                    live = sess.process_frame(frame)
+                self.assertTrue(live["aligned"])
+                self.assertEqual(live["step"], live_step)
+
+                res = sess.finalize()
+                uncovered = list(range(final_step + 1, 7))
+                self.assertEqual(res["overall"], "NG" if uncovered else "PASS")
+                self.assertEqual(res["checked_steps"], 6)
+                self.assertEqual(res["test_steps_found"], final_step)
+                self.assertEqual(res["ng_count"], len(uncovered))
+                self.assertEqual([d["step"] for d in res["defects"]], uncovered)
+                self.assertEqual([c["step"] for c in res["ng_cards"]], uncovered)
+                for defect in res["defects"]:
+                    self.assertIn("未覆盖", defect["reason"])
+                self.assertEqual(sess.finalize()["defects"], res["defects"])
+
+    def test_realtime_coverage_and_detected_defects_are_reported_independently(self):
+        frames = self.dark_frames[:24].copy()
+        x1, y1, x2, y2 = self.icons[0]
+        # Remove part of step 2's first icon while keeping enough pixels to match it.
+        x_mid = (x1 + x2) // 2
+        frames[14:20, y1:y2 + 1, x_mid:x2 + 1] = frames[0, y1:y2 + 1, x_mid:x2 + 1]
+
+        filtered = []
+
+        def filter_observed_defects(defects, _context):
+            filtered.extend(defects)
+            return []
+
+        pack_with_filter = dict(self.dark_tmpl, manifest={}, plugin_ns={"post_filter_defects": filter_observed_defects})
+        scene = get_scene("led_marquee")
+        for pack, steps in ((self.dark_tmpl, [2, 4, 5, 6]), (pack_with_filter, [4, 5, 6])):
+            with self.subTest(steps=steps):
+                sess = scene.create_session(pack, fps=30.0)
+                for frame in frames:
+                    sess.process_frame(frame)
+                res = sess.finalize()
+                self.assertEqual(res["overall"], "NG")
+                self.assertEqual(res["ng_count"], len(steps))
+                self.assertEqual([d["step"] for d in res["defects"]], steps)
+                self.assertEqual([c["step"] for c in res["ng_cards"]], steps)
+                if pack is self.dark_tmpl:
+                    self.assertIn("缺灯", res["defects"][0]["reason"])
+
+        self.assertEqual([d["step"] for d in filtered], [2])
+        self.assertIn("缺灯", filtered[0]["reason"])
 
     def test_redlines_dead_led_and_crosstalk_never_forgiven(self):
         # Real dead LED MUST still be caught as NG!

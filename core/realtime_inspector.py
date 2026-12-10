@@ -489,35 +489,75 @@ class RealtimeInspectionSession:
             "auto_done": auto_done,
         }
 
-    def finalize(self):
-        """Finalize session (in Mode A flush last step; in Mode B run 0.3s full Virtual-Full-On verification)."""
-        self.state = "FINISHED"
-        if self.aligned_H is not None:
-            if len(self.cur_seg_frames) >= 2 and not self.cur_seg_judged:
-                self._judge_current_segment_live()
-            total_ms = round((time.time() - self.start_ts) * 1000, 1)
-            overall = "PASS" if len(self.defects) == 0 else "NG"
-            if self.ng_cards:
-                ov_bgr = self.ng_cards[0]["img_bgr"]
-            else:
-                ov_bgr = cv2.warpPerspective(
-                    self.running_vfull, self.aligned_H, (self.tw, self.th), flags=cv2.INTER_LINEAR + cv2.WARP_INVERSE_MAP
-                )
-                ov_bgr = ve.draw_cn_text(ov_bgr, f"实时检测全部 PASS ({self.tmpl_ptr}步)", (10, 10), (80, 255, 120), 16, (15, 30, 15))
-            return {
-                "overall": overall,
-                "ng_count": len(self.defects),
-                "checked_steps": len(self.tmpl_steps),
-                "test_steps_found": self.tmpl_ptr,
-                "ecc": round(self.ecc, 4),
-                "angle_deg": round(self.angle_deg, 2),
-                "align_ms": self.align_ms,
-                "total_ms": total_ms,
-                "defects": self.defects,
-                "ng_cards": self.ng_cards,
-                "overview_bgr": ov_bgr,
-            }
+    def _filter_defects(self, defects):
+        post_filter = self.pack.get("plugin_ns", {}).get("post_filter_defects")
+        if post_filter is not None:
+            try:
+                return list(post_filter([d.copy() for d in defects], {"manifest": self.pack["manifest"]}))
+            except Exception:
+                pass
+        return defects.copy()
 
+    def finalize(self):
+        """Finalize live step coverage or fall back to virtual-full-on batch inspection."""
+        self.state = "FINISHED"
+        if self.aligned_H is None:
+            res = self._finalize_batch()
+            defects = self._filter_defects(res["defects"])
+            res.update(defects=defects, ng_count=len(defects), overall="NG" if defects else "PASS")
+            return res
+
+        self._judge_current_segment_live()
+        total_ms = round((time.time() - self.start_ts) * 1000, 1)
+        total_steps = len(self.tmpl_steps)
+        defects = self._filter_defects(self.defects)
+        reported = {(d["step"], d["reason"]) for d in defects}
+        ng_cards = [c for c in self.ng_cards if (c["step"], c["reason"]) in reported]
+
+        # Coverage is independent of the pack's defect filter. The live pointer already
+        # accounts for any skipped steps reported by the matcher between observed steps.
+        first_uncovered = self.tmpl_ptr + 1
+        reason = "步骤未覆盖（检测结束前缺少有效画面）"
+        for step_no in range(first_uncovered, total_steps + 1):
+            defects.append({"step": step_no, "reason": reason})
+            if len(ng_cards) < 8:
+                ng_cards.append({
+                    "step": step_no,
+                    "reason": reason,
+                    "img_bgr": ve.render_ng_card(self.tmpl_steps[step_no - 1], None, step_no, "NG", reason, None),
+                })
+
+        overall = "NG" if defects else "PASS"
+        if first_uncovered <= total_steps:
+            steps = str(total_steps) if first_uncovered == total_steps else f"{first_uncovered}-{total_steps}"
+            ov_bgr = self._draw_final_banner(f"NG | Step {steps} 未覆盖（缺少有效画面）", overall)
+        elif ng_cards:
+            ov_bgr = ng_cards[0]["img_bgr"]
+        else:
+            banner = f"实时检测 NG ({len(defects)}项)" if defects else f"实时检测全部 PASS ({total_steps}步)"
+            ov_bgr = self._draw_final_banner(banner, overall)
+        return {
+            "overall": overall,
+            "ng_count": len(defects),
+            "checked_steps": total_steps,
+            "test_steps_found": self.tmpl_ptr,
+            "ecc": round(self.ecc, 4),
+            "angle_deg": round(self.angle_deg, 2),
+            "align_ms": self.align_ms,
+            "total_ms": total_ms,
+            "defects": defects,
+            "ng_cards": ng_cards,
+            "overview_bgr": ov_bgr,
+        }
+
+    def _draw_final_banner(self, banner, overall):
+        aligned_vfull = cv2.warpPerspective(
+            self.running_vfull, self.aligned_H, (self.tw, self.th), flags=cv2.INTER_LINEAR + cv2.WARP_INVERSE_MAP
+        )
+        color, background = ((80, 255, 120), (15, 30, 15)) if overall == "PASS" else ((255, 95, 95), (35, 10, 10))
+        return ve.draw_cn_text(aligned_vfull, banner, (10, 10), color, 16, background)
+
+    def _finalize_batch(self):
         # Mode B finalize: run full batch Virtual Full-On alignment on collected diffs (takes ~0.3s!)
         if len(self.recorded_diffs) < 5:
             return {
