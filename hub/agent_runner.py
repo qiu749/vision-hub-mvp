@@ -1529,6 +1529,22 @@ def approve_proposal(proposal_id: int, push_station_id: str = "STATION-01", save
     if prop["status"] == "approved":
         raise ValueError("该提案已发布")
 
+    # Fail-closed 发布门禁：守护红线未全绿一律禁止批准发布。
+    # 未收敛 / 红线未过的模型绝不许通过一键批准灰度上线；必须先补样图、
+    # 重训或调参让守护矩阵全部通过后再来审批。
+    matrix = prop.get("matrix") or []
+    failed_critical = [
+        c for c in matrix
+        if c.get("critical", True) and not c.get("passed")
+    ]
+    if not prop.get("guard_passed") or failed_critical:
+        labels = [str(c.get("label") or c.get("key") or "未命名红线") for c in failed_critical]
+        detail = "；".join(labels[:3]) if labels else "守护矩阵未通过"
+        raise ValueError(
+            f"该提案防漏检红线未全过，禁止发布。未通过项：{detail}。"
+            f"请先补充不同板件样图 / 提高训练轮数 / 收紧判定阈值，复测全绿后再审批。"
+        )
+
     if prop.get("proposal_kind") == "new_scene" and prop.get("draft_zip_path"):
         res = _promote_draft_pack(prop, push_station_id=push_station_id, canary_total=canary_total)
     else:
