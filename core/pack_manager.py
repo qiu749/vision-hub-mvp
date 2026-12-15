@@ -1,4 +1,5 @@
 import io
+from copy import deepcopy
 import json
 import hashlib
 import zipfile
@@ -153,9 +154,19 @@ def run_pack_inspection(pack_data: dict, frames: np.ndarray, fps: float, simulat
     res = ve.inspect_frames_with_template(
         frames, fps, pack_data, simulate_tilt=simulate_tilt, simulate_defect=simulate_defect
     )
-    plugin_ns = pack_data.get("plugin_ns", {})
-    if "post_filter_defects" in plugin_ns:
-        res["defects"] = plugin_ns["post_filter_defects"](res["defects"], {"manifest": pack_data["manifest"]})
-        res["ng_count"] = len(res["defects"])
-        res["overall"] = "PASS" if res["ng_count"] == 0 else "NG"
+    return apply_defect_hook(pack_data, res)
+
+
+def apply_defect_hook(pack_data, res):
+    """A plugin may add evidence, but never turn a blocked result into PASS."""
+    hook = pack_data.get("plugin_ns", {}).get("post_filter_defects")
+    if not hook or res["overall"] == "INCOMPLETE":
+        return res
+    filtered = hook(deepcopy(res["defects"]), {"manifest": dict(pack_data["manifest"])})
+    for item in filtered or []:
+        if isinstance(item, dict) and item.get("reason") and item not in res["defects"]:
+            # A plugin cannot attest that the engine recognized an injected fault.
+            res["defects"].append({"step": item.get("step"), "reason": str(item["reason"])})
+    if res["defects"]:
+        res.update(ng_count=len(res["defects"]), overall="NG")
     return res

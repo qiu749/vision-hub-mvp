@@ -108,6 +108,8 @@ class RealtimeInspectionSession:
         self.defects = []
         self.ng_cards = []
         self.checked_steps_live = 0
+        self.observed_steps = 0
+        self.skipped = set()
         self.captured_steps_mode_b = 0
 
         # Buffer for Mode B (when no opening full-on exists)
@@ -157,7 +159,15 @@ class RealtimeInspectionSession:
         self.cur_seg_judged = True
 
         if self.tmpl_ptr >= len(self.tmpl_steps):
-            return None
+            # Only tolerate a continuation of the last already-checked segment.
+            if self.tmpl_steps:
+                cmp = ve.compare_single_step(self.tmpl_steps[-1], st, self.params)
+                if cmp["soft_iou"] > .78 and not cmp["color_ng"] and not cmp["extra_px"] and not cmp["miss_px"]:
+                    return None
+            self.observed_steps += 1
+            issue = {"step": self.observed_steps, "reason": "灯序异常：出现模板之外的亮灯步骤"}
+            self.defects.append(issue)
+            return [dict(issue, status="NG")]
 
         # Deduplicate brief PWM/shutter flicker continuation of the step we JUST judged
         if self.tmpl_ptr > 0:
@@ -168,6 +178,7 @@ class RealtimeInspectionSession:
             if prev_match and not cur_match:
                 return None
 
+        self.observed_steps += 1
         # Match against tmpl_steps[ptr : ptr+4] with sequential & hue preference
         # (prevents same-position RGB color steps from skipping the current step!)
         best_j, best_iou, best_rank = -1, 0.0, -1e9
@@ -189,6 +200,7 @@ class RealtimeInspectionSession:
         if best_j != -1 and best_iou >= 0.35:
             # Any skipped steps between tmpl_ptr and best_j are REAL DEAD / MISSING STEPS!
             for skipped in range(self.tmpl_ptr, best_j):
+                self.skipped.add(skipped)
                 t_skip = self.tmpl_steps[skipped]
                 reason = f"死灯/漏步! Step{skipped + 1}全程未亮"
                 self.defects.append({"step": skipped + 1, "reason": reason})
@@ -203,7 +215,7 @@ class RealtimeInspectionSession:
             t_st = self.tmpl_steps[best_j]
             cmp = ve.compare_single_step(t_st, st, self.params)
             is_miss = (cmp["miss_px"] >= max(30, miss_px_th) and (cmp["miss_ratio"] > miss_ratio_th or best_j < 3))
-            is_extra = (cmp["extra_px"] >= extra_px_th and best_j >= 3)
+            is_extra = (cmp["extra_px"] >= extra_px_th)
             issues = []
             if is_miss:
                 issues.append(f"缺灯/不亮(缺{cmp['miss_px']}px)")
@@ -229,7 +241,7 @@ class RealtimeInspectionSession:
             }
             new_events.append({"step": step_no, "status": status, "reason": reason})
             self.tmpl_ptr = best_j + 1
-            self.checked_steps_live = self.tmpl_ptr
+            self.checked_steps_live = self.tmpl_ptr - len(self.skipped)
         else:
             # Check if it's a passable thin segment, color error, or sequence swap!
             t_st = self.tmpl_steps[self.tmpl_ptr]
@@ -243,7 +255,7 @@ class RealtimeInspectionSession:
                 }
                 new_events.append({"step": step_no, "status": "OK", "reason": "PASS"})
                 self.tmpl_ptr += 1
-                self.checked_steps_live = self.tmpl_ptr
+                self.checked_steps_live = self.tmpl_ptr - len(self.skipped)
                 return new_events
 
             if cmp["color_ng"] and (cmp["soft_iou"] >= 0.25 or (cmp["miss_px"] == 0 and cmp["extra_px"] == 0)):
@@ -274,7 +286,7 @@ class RealtimeInspectionSession:
             }
             new_events.append({"step": step_no, "status": "NG", "reason": reason})
             self.tmpl_ptr += 1
-            self.checked_steps_live = self.tmpl_ptr
+            self.checked_steps_live = self.tmpl_ptr - len(self.skipped)
 
         return new_events
 
@@ -449,11 +461,12 @@ class RealtimeInspectionSession:
             status_banner = f"实时追踪采集(无开头全亮): 已捕获 {self.captured_steps_mode_b} 步 (结束0.3秒自动摆正全检)"
             vis = self._draw_live_frame(rs, lit_mask, status_banner)
 
-        auto_done = (self.dark_streak >= int(self.fps * 2.2) and (self.tmpl_ptr >= 3 or self.captured_steps_mode_b >= 3))
+        auto_done = (self.dark_streak >= int(self.fps * 2.2) and (self.tmpl_ptr > 0 or self.captured_steps_mode_b > 0))
         return {
             "vis_bgr": vis,
             "state": self.state,
-            "step": self.tmpl_ptr if self.aligned_H is not None else self.captured_steps_mode_b,
+            "step": self.checked_steps_live,
+            "captured_steps": self.observed_steps if self.aligned_H is not None else self.captured_steps_mode_b,
             "total_steps": len(self.tmpl_steps),
             "ng_count": len(self.defects),
             "aligned": self.aligned_H is not None,
@@ -463,26 +476,38 @@ class RealtimeInspectionSession:
             "auto_done": auto_done,
         }
 
-    def finalize(self):
+    def finalize(self, *, interrupted=False):
+        result = self._finish()
+        if interrupted and result["overall"] == "PASS":
+            result["overall"] = "INCOMPLETE"
+            result["incomplete_reason"] = "检测中断，请重新采集"
+            result["overview_bgr"] = ve.draw_cn_text(
+                self.running_vfull.copy(), result["incomplete_reason"], (10, 10), (255, 165, 60), 16
+            )
+        return result
+
+    def _finish(self):
         """Finalize session (in Mode A flush last step; in Mode B run 0.3s full Virtual-Full-On verification)."""
         self.state = "FINISHED"
         if self.aligned_H is not None:
             if len(self.cur_seg_frames) >= 2 and not self.cur_seg_judged:
                 self._judge_current_segment_live()
             total_ms = round((time.time() - self.start_ts) * 1000, 1)
-            overall = "PASS" if len(self.defects) == 0 else "NG"
+            complete = bool(self.tmpl_steps) and self.tmpl_ptr == len(self.tmpl_steps) and not self.skipped and self.ecc > 0
+            overall = "NG" if self.defects else ("PASS" if complete else "INCOMPLETE")
             if self.ng_cards:
                 ov_bgr = self.ng_cards[0]["img_bgr"]
             else:
                 ov_bgr = cv2.warpPerspective(
                     self.running_vfull, self.aligned_H, (self.tw, self.th), flags=cv2.INTER_LINEAR + cv2.WARP_INVERSE_MAP
                 )
-                ov_bgr = ve.draw_cn_text(ov_bgr, f"实时检测全部 PASS ({self.tmpl_ptr}步)", (10, 10), (80, 255, 120), 16, (15, 30, 15))
+                ov_bgr = ve.draw_cn_text(ov_bgr, f"{overall} ({self.checked_steps_live}/{len(self.tmpl_steps)} 步)", (10, 10), (80, 255, 120) if overall == "PASS" else (255, 165, 60), 16, (15, 30, 15))
             return {
                 "overall": overall,
                 "ng_count": len(self.defects),
-                "checked_steps": len(self.tmpl_steps),
-                "test_steps_found": self.tmpl_ptr,
+                "checked_steps": self.checked_steps_live,
+                "required_steps": len(self.tmpl_steps),
+                "test_steps_found": self.observed_steps,
                 "ecc": round(self.ecc, 4),
                 "angle_deg": round(self.angle_deg, 2),
                 "align_ms": self.align_ms,
@@ -495,9 +520,9 @@ class RealtimeInspectionSession:
         # Mode B finalize: run full batch Virtual Full-On alignment on collected diffs (takes ~0.3s!)
         if len(self.recorded_diffs) < 5:
             return {
-                "overall": "NG", "ng_count": 1, "checked_steps": len(self.tmpl_steps), "test_steps_found": 0,
+                "overall": "INCOMPLETE", "ng_count": 0, "checked_steps": 0, "required_steps": len(self.tmpl_steps), "test_steps_found": 0,
                 "ecc": 0.0, "angle_deg": 0.0, "align_ms": 0.0, "total_ms": 0.0,
-                "defects": [{"step": 1, "reason": "未检测到有效亮灯画面"}], "ng_cards": [],
+                "defects": [], "incomplete_reason": "未检测到有效亮灯画面", "ng_cards": [],
                 "overview_bgr": np.zeros((self.th, self.tw, 3), dtype=np.uint8),
             }
         arr = np.array(self.recorded_diffs, dtype=np.uint8)

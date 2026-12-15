@@ -297,6 +297,13 @@
   .dot-green { background: var(--green); }
   .dot-live { background: var(--green); animation: breathe 2.4s ease-in-out infinite; }
   .dot-red { background: var(--red); }
+  .dot-hold { background: #f5b942; }
+  .tag.tag-hold { color:#ffcf76; background:rgba(245,185,66,.09); border-color:rgba(245,185,66,.32); }
+  .attention { display:flex; align-items:center; gap:16px; padding:14px 16px; border:1px solid var(--border-strong); background:var(--surface); border-radius:10px; margin-bottom:16px; flex-wrap:wrap; }
+  .attention[hidden] { display:none; }
+  .attention > div { flex:1; min-width:180px; }
+  .attention strong { font-size:14px; }
+  .attention p { color:var(--text-2); margin:4px 0 0; font-size:12px; line-height:1.6; }
   .dot-gray { background: var(--muted); }
 
   .tag {
@@ -1071,6 +1078,43 @@
     .station-grid, .model-grid { grid-template-columns: 1fr; }
     .stepper { grid-template-columns: repeat(2, 1fr); }
   }
+  @media (max-width: 740px) {
+    body { flex-direction:column; }
+    aside { width:100%; height:auto; padding:8px 10px; position:relative; flex-direction:row;
+      align-items:center; justify-content:space-between; flex-wrap:wrap; border:0; gap:6px; }
+    .brand { margin:0; padding:0; border:0; gap:6px; }
+    .brand-name { font-size:13px; }
+    .sidebar-footer { order:1; padding:0; margin:0; border:0; flex-direction:row; gap:4px; flex:auto; justify-content:flex-end; }
+    aside::after { content:""; order:1; flex-basis:100%; height:0; }
+    .sidebar-footer .btn { font-size:12px; padding:6px 8px; }
+    .nav-item { order:2; flex-direction:column; flex:1 0 17%; padding:8px 0; margin:0;
+      gap:5px; font-size:11px; white-space:nowrap; }
+    .nav-item .cnt { display:none!important; }
+    .topbar { padding:8px 12px; min-height:46px; height:auto; flex-wrap:wrap; gap:6px; }
+    .topbar-right, .station-grid > *, .model-grid > * { min-width:0; }
+    .content { padding:12px; }
+    .ov-ai-strip,.ov-ai-left { flex-wrap:wrap; gap:10px; }
+    .ov-ai-left { flex-basis:100%; }
+    #ov-ai-desc { white-space:normal!important; overflow-wrap:anywhere; }
+    .attention { padding:12px; gap:10px; }
+    .attention > div { min-width:190px; overflow-wrap:anywhere; }
+    .attention button { margin-left:auto; }
+    .filter-bar #flt-q, .filter-bar #flt-model { flex:1 1 110px; min-width:0; }
+    .kpi-row { gap:8px; }
+    .kpi,.card { padding:12px; }
+    .kpi-val { font-size:22px; }
+    .content.agent-mode { height:calc(100dvh - 208px); min-height:370px; }
+    #topbar-agent-tools .btn { padding:5px 6px; font-size:11px; }
+    #view-results .table-wrap table,#tb-results { display:block; width:100%; min-width:0; }
+    #view-results thead, #tb-results td:nth-child(5) { display:none; }
+    #tb-results tr { display:grid; grid-template-columns:1fr auto; gap:6px; align-items:center;
+      padding:12px 0; border-top:1px solid var(--border); }
+    #tb-results tr td { display:block; min-width:0!important; padding:0; border:0;
+      white-space:normal!important; overflow-wrap:anywhere; }
+    #tb-results td:nth-child(2) { grid-row:1; grid-column:1; font-size:14px; }
+    #tb-results td:nth-child(4) { grid-row:1; grid-column:2; justify-self:end; }
+    #tb-results td:nth-child(6) { grid-column:1/-1; }
+  }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
   }
@@ -1147,6 +1191,7 @@
           <button class="btn btn-xs" id="ov-ai-dismiss-btn">忽略</button>
         </div>
       </div>
+      <div class="attention" id="review-focus" hidden aria-live="polite"></div>
       <div class="kpi-row">
         <div class="kpi">
           <div class="kpi-label">在线工位</div>
@@ -1162,7 +1207,7 @@
           <div class="kpi-meta" id="k-pn">PASS 0 / NG 0</div>
         </div>
         <div class="kpi">
-          <div class="kpi-label">直通良率</div>
+          <div class="kpi-label">有效检测通过率</div>
           <div class="kpi-val" id="k-yield">-</div>
           <div class="mini-bar"><div id="k-yield-bar" style="width:0%"></div></div>
         </div>
@@ -1210,6 +1255,7 @@
             <button class="active" onclick="setResFilter('', this)">全部</button>
             <button onclick="setResFilter('NG', this)">NG</button>
             <button onclick="setResFilter('PASS', this)">PASS</button>
+            <button onclick="setResFilter('INCOMPLETE', this)">未检完</button>
           </div>
           <select id="flt-model" style="width:160px;" onchange="loadResultsFiltered()">
             <option value="">全部料号</option>
@@ -1307,8 +1353,8 @@
               <div id="prop-guard-banner"></div>
               <div style="font-size:12px;color:var(--text-2);line-height:1.55;" id="prop-diagnosis"></div>
 
-              <div class="wb-art-imgbox" style="min-height:185px;">
-                <img id="prop-proof-img" style="display:none;max-height:240px;cursor:zoom-in;" onclick="openImgModal('守护回归对比图', this.src)" />
+              <div class="wb-art-imgbox" style="flex:none;min-width:0;background:#05080d;border-radius:8px;overflow:hidden;">
+                <img id="prop-proof-img" alt="回归测试证据" style="display:none;width:100%;max-height:240px;object-fit:contain;cursor:zoom-in;" onclick="openImgModal('守护回归对比图', this.src)" />
                 <span id="prop-proof-empty" style="font-size:12px;color:var(--muted);">点击下方矩阵行查看对应场景对比图</span>
               </div>
 
@@ -1358,7 +1404,7 @@
                   <option value="STATION-01">发布并下发 STATION-01</option>
                   <option value="STATION-02">发布并下发 STATION-02</option>
                   <option value="ALL">发布并下发全部工位</option>
-                  <option value="NONE">仅存为新版本</option>
+                  <option value="NONE" selected>仅发布，不下发到现有工位</option>
                 </select>
                 <button class="btn btn-primary btn-sm" id="prop-approve-btn" onclick="approveActiveProposal()">确认发布</button>
               </div>
@@ -1394,7 +1440,7 @@
             <div class="ag-side-body">
               <span style="font-size:12px;color:var(--text-2);" id="an-total-tag">-</span>
               <div>
-                <div style="font-size:11.5px;color:var(--muted);margin-bottom:8px;">各料号直通良率</div>
+                <div style="font-size:11.5px;color:var(--muted);margin-bottom:8px;">各料号有效检测良率</div>
                 <div id="an-model-bars" style="display:flex;flex-direction:column;gap:9px;"></div>
               </div>
               <div style="padding-top:12px;border-top:1px solid var(--border);">
@@ -1630,11 +1676,42 @@ async function api(url, opts={}) {
   return data;
 }
 
+function verdictTag(r) {
+  const [style, dot, label] = r.overall === 'PASS' ? ['pass','green','PASS'] :
+    r.overall === 'NG' ? ['ng','red','NG ' + (r.ng_count || '')] : ['hold','hold','未检完'];
+  return `<span class="tag tag-${style}"><span class="dot dot-${dot}"></span>${label}</span>`;
+}
+
+function showReviewFocus(rows) {
+  const banner = document.getElementById('review-focus');
+  const groups = new Map();
+  rows.forEach((row, index) => {
+    if (row.overall === 'PASS') return;
+    const defect = row.defects?.[0];
+    const reason = row.overall === 'INCOMPLETE' ? '未检完' : (defect?.reason || '不良').split(/[!！(（:：]/)[0];
+    const key = JSON.stringify([row.station_id,row.model_code,row.pack_version,row.overall,defect?.step,reason]);
+    if (!groups.has(key)) groups.set(key, { index, row, defect, reason, count: 0 });
+    groups.get(key).count++;
+  });
+  const sorted = [...groups.values()].sort((a,b) => b.count-a.count || a.index-b.index);
+  banner.hidden = !sorted.length;
+  if (banner.hidden) return;
+  const {row:r, index, count, defect, reason} = sorted[0];
+  const hold = r.overall === 'INCOMPLETE';
+  const subject = hold ? '采集未完成' : (defect ? '第 ' + defect.step + ' 步 · ' + reason : reason);
+  const next = hold ? '检查视频是否中断，再重新采集完整灯序。' :
+    count > 1 ? '建议对比同一工位的定位与曝光变化，再决定是否调参。' : '查看标准与实拍证据，确认异常位置。';
+  banner.innerHTML = `${verdictTag(r)}
+    <div><strong>${escHtml(r.station_id)}　${escHtml(subject)}</strong>
+    <p>${escHtml(r.model_code)} ${escHtml(r.pack_version)} · 最近 ${rows.length} 次检测中出现 ${count} 次。 ${next}</p></div>
+    <button class="btn btn-sm" onclick="openResultDetailObj(cacheRecent[${index}])">查看最近一件</button>`;
+}
+
 async function refreshAll() {
   const [dash, studio, packs, stations, cfg, desk, recent, pendingProps] = await Promise.all([
     api('/api/dashboard'), api('/api/models/studio'), api('/api/packs'),
     api('/api/stations'), api('/api/agent_config'), api('/api/desktop_videos'),
-    api('/api/results?limit=6'), api('/api/proposals?status=pending').catch(() => [])
+    api('/api/results?limit=100'), api('/api/proposals?status=pending').catch(() => [])
   ]);
   cacheStudio = studio; cachePacks = packs; cacheStations = stations; cacheDesktop = desk; cacheRecent = recent;
   AG.pendingProposals = pendingProps || [];
@@ -1656,8 +1733,9 @@ async function refreshAll() {
   document.getElementById('k-stations').textContent = `${dash.online_stations} / ${dash.total_stations}`;
   document.getElementById('k-packs').textContent = `${studio.length} / ${dash.packs_cnt}`;
   document.getElementById('k-total').textContent = dash.res_total;
-  document.getElementById('k-pn').textContent = `PASS ${dash.res_pass} / NG ${dash.res_ng}`;
-  document.getElementById('k-yield').textContent = `${dash.yield_rate}%`;
+  document.getElementById('k-pn').textContent = `通过 ${dash.res_pass} · NG ${dash.res_ng} · 未检完 ${dash.res_incomplete}`;
+  showReviewFocus(recent);
+  document.getElementById('k-yield').textContent = dash.res_pass + dash.res_ng ? `${dash.yield_rate}%` : '—';
   document.getElementById('k-yield-bar').style.width = `${dash.yield_rate}%`;
 
   const fltSel = document.getElementById('flt-model');
@@ -1665,7 +1743,7 @@ async function refreshAll() {
   fltSel.innerHTML = '<option value="">全部料号</option>' + studio.map(m => `<option value="${m.model_code}">${m.model_code}</option>`).join('');
   fltSel.value = prevFlt;
 
-  const packOpts = packs.map(p => `<option value="${p.id}">${p.model_code} ${p.version}${p.status==='published'?' (现行)':''}</option>`).join('');
+  const packOpts = packs.filter(p => p.status === "published").map(p => `<option value="${p.id}">${p.model_code} ${p.version}${p.status==='published'?' (现行)':''}</option>`).join('');
   document.getElementById('station-wall').innerHTML = stations.length ? stations.map(s => `
     <div class="station-card">
       <div class="st-head">
@@ -1691,12 +1769,12 @@ async function refreshAll() {
     if (el && s.target_pack_id) el.value = String(s.target_pack_id);
   });
 
-  document.getElementById('tb-recent').innerHTML = recent.length ? recent.map((r, i) => `
+  document.getElementById('tb-recent').innerHTML = recent.length ? recent.slice(0, 6).map((r, i) => `
     <tr>
       <td style="color:var(--muted);white-space:nowrap;">${r.created_at.slice(5)}</td>
-      <td style="white-space:nowrap;font-weight:600;">${r.sn}</td>
-      <td style="white-space:nowrap;">${r.model_code} <span style="color:var(--muted);">${r.pack_version}</span></td>
-      <td style="white-space:nowrap;"><span class="tag ${r.overall==='PASS'?'tag-pass':'tag-ng'}"><span class="dot ${r.overall==='PASS'?'dot-green':'dot-red'}"></span>${r.overall}${r.ng_count>0?' '+r.ng_count:''}</span>${r.flagged_fp?' <span class="tag tag-blue">已反推</span>':''}</td>
+      <td style="white-space:nowrap;font-weight:600;">${escHtml(r.sn)}</td>
+      <td style="white-space:nowrap;">${escHtml(r.model_code)} <span style="color:var(--muted);">${escHtml(r.pack_version)}</span></td>
+      <td style="white-space:nowrap;">${verdictTag(r)}${r.flagged_fp?' <span class="tag tag-blue">已反推</span>':''}</td>
       <td style="white-space:nowrap;"><button class="btn btn-text btn-xs" onclick="openResultDetailObj(cacheRecent[${i}])">详情</button></td>
     </tr>
   `).join('') : '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:20px;">暂无记录</td></tr>';
@@ -1728,22 +1806,25 @@ async function refreshAll() {
   await loadResultsFiltered();
 }
 
+let resultsRequest = 0;
 async function loadResultsFiltered() {
+  const request = ++resultsRequest;
   const m = document.getElementById('flt-model').value;
   const q = document.getElementById('flt-q').value.trim();
   const url = `/api/results?limit=60&overall=${encodeURIComponent(fltOverall)}&model_code=${encodeURIComponent(m)}&q=${encodeURIComponent(q)}`;
   const results = await api(url);
+  if (request !== resultsRequest) return;
   cacheResults = results;
 
   document.getElementById('tb-results').innerHTML = results.length ? results.map((r, idx) => `
     <tr>
       <td style="color:var(--muted);white-space:nowrap;">${r.created_at.slice(5)}</td>
-      <td style="white-space:nowrap;font-weight:600;">${r.sn}</td>
-      <td style="white-space:nowrap;">${r.model_code} <span style="color:var(--muted);">${r.pack_version}</span></td>
-      <td style="white-space:nowrap;"><span class="tag ${r.overall==='PASS'?'tag-pass':'tag-ng'}"><span class="dot ${r.overall==='PASS'?'dot-green':'dot-red'}"></span>${r.overall}${r.ng_count>0?' '+r.ng_count:''}</span>${r.flagged_fp?' <span class="tag tag-blue">已反推</span>':''}</td>
+      <td style="white-space:nowrap;font-weight:600;">${escHtml(r.sn)}</td>
+      <td style="white-space:nowrap;">${escHtml(r.model_code)} <span style="color:var(--muted);">${escHtml(r.pack_version)}</span></td>
+      <td style="white-space:nowrap;">${verdictTag(r)}${r.flagged_fp?' <span class="tag tag-blue">已反推</span>':''}</td>
       <td style="white-space:nowrap;color:var(--text-2);">${r.angle_deg>=0?'+':''}${r.angle_deg}°</td>
       <td style="min-width:160px;">
-        ${r.defects.length ? `<span class="reason-text">Step ${r.defects[0].step}: ${r.defects[0].reason}${r.defects.length>1?' (+'+(r.defects.length-1)+')':''}</span>` : `<span class="ok-text">${r.checked_steps} 步正常</span>`}
+        ${r.overall === "INCOMPLETE" ? `已检 ${r.checked_steps} / ${r.required_steps ?? "?"} 步 · 需重采` : r.defects.length ? `<span class="reason-text">第 ${r.defects[0].step} 步 · ${escHtml(r.defects[0].reason)}${r.defects.length>1?' (+'+(r.defects.length-1)+')':''}</span>` : `<span class="ok-text">${r.checked_steps} 步正常</span>`}
       </td>
       <td>${r.image_rel ? `<img class="thumb" src="/api/files/${r.image_rel}" onclick="openResultDetailObj(cacheResults[${idx}])" />` : '-'}</td>
       <td style="white-space:nowrap;">
@@ -2171,7 +2252,7 @@ function togglePreviewDetect() {
       prog.classList.remove('shimmer');
       img.src = d.overview_url || ('data:image/jpeg;base64,' + d.overview_b64);
       prog.style.width = '100%';
-      stat.innerHTML = `<span class="tag ${d.overall==='PASS'?'tag-pass':'tag-ng'}">${d.overall}</span> ${d.checked_steps}步 · 摆正 ${d.angle_deg>=0?'+':''}${d.angle_deg}° · ECC ${d.ecc}`;
+      stat.innerHTML = `${verdictTag(d)} ${d.checked_steps}步 · 摆正 ${d.angle_deg>=0?'+':''}${d.angle_deg}° · ECC ${d.ecc}`;
       stopPreviewDetect(false);
     } else if (d.type === 'error') {
       showToast(d.msg, 4500);
@@ -2195,7 +2276,7 @@ function renderPvSuiteTable() {
     <tr>
       <td>${r.label}</td>
       <td><span class="tag">${r.expected}</span></td>
-      <td><span class="tag ${r.actual==='PASS'?'tag-pass':'tag-ng'}">${r.actual}${r.ng_count>0?' ('+r.ng_count+')':''}</span></td>
+      <td>${verdictTag({...r, overall:r.actual})}</td>
       <td><span class="tag ${r.passed_expectation?'tag-pass':'tag-ng'}">${r.passed_expectation ? (r.expected==='NG'?'成功拦截':'通过') : '未达预期'}</span></td>
       <td style="color:var(--text-2);">${Math.round(r.total_ms)}ms</td>
       <td><button class="btn btn-xs" onclick="document.getElementById('pv-suite-img').src='${r.overview_url}';openSuiteLightbox(${i})">看图</button></td>
@@ -2523,19 +2604,29 @@ function openResultDetailObj(r) {
   let html = `
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:10px;">
       <div style="font-size:12.5px;color:var(--text-2);">
-        <b style="color:var(--text);">${r.sn}</b> · ${r.model_code} ${r.pack_version} · ${r.angle_deg>=0?'+':''}${r.angle_deg}° (ECC ${r.ecc})
+        <b style="color:var(--text);">${escHtml(r.sn)}</b> · ${escHtml(r.model_code)} ${escHtml(r.pack_version)} · ${r.angle_deg>=0?'+':''}${r.angle_deg}° (ECC ${r.ecc})
       </div>
       <div style="display:flex;gap:8px;align-items:center;">
-        <span class="tag ${r.overall==='PASS'?'tag-pass':'tag-ng'}">${r.overall}</span>
-        ${r.overall==='NG' ? `<button class="btn btn-primary btn-sm" onclick="closeModal();launchWorkbench('${r.model_code}', null, ${r.id}, '${thumb}', '${reason.replace(/'/g,'')}')">进入 AI 调优工作台</button>` : ''}
+        ${verdictTag(r)}
+        ${r.overall==='NG' ? `<button class="btn btn-primary btn-sm" id="detail-review">进入 AI 调优工作台</button>` : ''}
       </div>
     </div>`;
+  html += `<div style="margin:0 0 14px;line-height:1.8;color:var(--text-2)">${escHtml(r.station_id)} · ${escHtml(r.created_at)} · 已检 ${r.checked_steps} / ${r.required_steps ?? '?'} 步</div>`;
+  if (r.overall === 'INCOMPLETE') {
+    html += '<div class="tag tag-hold" style="margin-bottom:14px">暂停放行 · 请检查采集信号，重新检测本件</div>';
+  } else if (!r.ng_cards?.length && r.defects?.length) {
+    html += '<p class="reason-text">' + escHtml(reason) + '</p>';
+  }
   if (r.ng_cards && r.ng_cards.length) {
-    html += r.ng_cards.map(c => `<div style="margin-bottom:14px;"><div class="reason-text" style="margin-bottom:6px;">Step ${c.step}: ${c.reason}</div><img src="/api/files/${c.image_rel}" /></div>`).join('');
+    html += r.ng_cards.map(c => `<div style="margin-bottom:14px;"><div class="reason-text" style="margin-bottom:6px;">第 ${escHtml(c.step)} 步 · ${escHtml(c.reason)}</div><img src="/api/files/${escHtml(c.image_rel)}" /></div>`).join('');
   } else if (r.image_rel) {
     html += `<img src="/api/files/${r.image_rel}" />`;
   }
   openModal(`检测详情 · ${r.sn}`, html);
+  document.getElementById("detail-review")?.addEventListener("click", () => {
+    closeModal();
+    launchWorkbench(r.model_code, null, r.id, thumb, reason);
+  });
 }
 
 // =========================================================================
@@ -2694,23 +2785,24 @@ function renderMarkdown(mdText) {
 async function loadAnalyticsSummary() {
   try {
     const s = await api('/api/analytics/summary');
+    const rate = r => r.pass + r.ng ? r.yield_rate+'%' : '—';
     const st = document.getElementById('ag-snap-total');
     const sy = document.getElementById('ag-snap-yield');
-    if (st) st.textContent = `${s.total} 块`;
+    if (st) st.textContent = `${s.total} 次`;
     if (sy) {
-      sy.textContent = `${s.yield_rate}%`;
+      sy.textContent = rate(s);
       sy.style.color = s.yield_rate >= 80 ? '#86efac' : (s.yield_rate >= 50 ? '#fcd34d' : '#fca5a5');
     }
     const totTag = document.getElementById('an-total-tag');
-    if (totTag) totTag.textContent = `总测 ${s.total} · 良率 ${s.yield_rate}%`;
+    if (totTag) totTag.textContent = `最近 ${s.total} 次 · 未检完 ${s.incomplete} · 良率 ${rate(s)}`;
 
     const mb = document.getElementById('an-model-bars');
     if (mb) {
       mb.innerHTML = s.by_model.length ? s.by_model.map(m => `
         <div>
           <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px;">
-            <span><b>${escHtml(m.model_code)}</b> <span style="color:var(--muted);">(${m.total}块)</span></span>
-            <span style="color:${m.yield_rate>=80?'#86efac':(m.yield_rate>=50?'#fcd34d':'#fca5a5')};font-weight:600;">${m.yield_rate}%</span>
+            <span><b>${escHtml(m.model_code)}</b> <span style="color:var(--muted);">(${m.total} 次 · 未检完 ${m.incomplete})</span></span>
+            <span style="color:${m.yield_rate>=80?'#86efac':(m.yield_rate>=50?'#fcd34d':'#fca5a5')};font-weight:600;">${rate(m)}</span>
           </div>
           <div class="prog-track"><div class="prog-bar" style="width:${m.yield_rate}%;background:${m.yield_rate>=80?'var(--green)':'var(--primary)'};"></div></div>
         </div>
@@ -2733,7 +2825,7 @@ async function loadAnalyticsSummary() {
       sb.innerHTML = s.by_station.length ? s.by_station.map(st => `
         <div style="display:flex;justify-content:space-between;align-items:center;padding:7px 10px;background:var(--input);border:1px solid var(--border);border-radius:6px;font-size:12px;">
           <span><b>${escHtml(st.station_id)}</b></span>
-          <span style="color:var(--text-2);">${st.total}块 · 良率 ${st.yield_rate}%</span>
+          <span style="color:var(--text-2);">${st.total} 次 · 未检完 ${st.incomplete} · 良率 ${rate(st)}</span>
         </div>
       `).join('') : '<span style="color:var(--muted);font-size:12px;">暂无工位统计</span>';
     }
@@ -2787,7 +2879,8 @@ function renderPendingProposalIndicators() {
       const okCnt = (p.matrix || []).filter(x => x.passed).length;
       strip.style.display = 'flex';
       document.getElementById('ov-ai-cnt').textContent = `AI 待审提案 (${list.length})`;
-      document.getElementById('ov-ai-desc').textContent = `${p.title} · 守护矩阵 ${okCnt}/${(p.matrix || []).length} ${p.guard_passed ? '红线通过' : '需复核红线'}`;
+      document.getElementById('ov-ai-desc').textContent = `${p.title} · 回归 ${okCnt}/${(p.matrix || []).length} · ${p.guard_passed ? '待审核' : '禁止发布，需复测'}`;
+      document.getElementById('ov-ai-open-btn').textContent = p.guard_passed ? '审阅提案 →' : '查看原因 →';
       document.getElementById('ov-ai-open-btn').onclick = () => { goView('analytics'); openProposalArtifact(p); };
       document.getElementById('ov-ai-dismiss-btn').onclick = () => dismissProposal(p.id);
     } else {
@@ -2852,7 +2945,12 @@ async function openProposalArtifact(propOrId) {
       ? await api(`/api/proposals/${propOrId}`)
       : propOrId;
     if (!p) return;
+    if (AG.activeProposal?.id !== p.id) document.getElementById('prop-push-st').value = 'NONE';
     AG.activeProposal = p;
+    const eligible = p.status === 'pending' && p.guard_passed;
+    const releaseButton = document.getElementById('prop-approve-btn');
+    releaseButton.disabled = !eligible;
+    releaseButton.textContent = eligible ? '确认发布' : '请先复测';
     openAgSidePane('proposal');
     switchPropSubTab('matrix');
     document.getElementById('prop-head-title').textContent = `提案 #${p.id} · ${p.model_code}`;
@@ -2862,7 +2960,7 @@ async function openProposalArtifact(propOrId) {
 
     document.getElementById('prop-guard-banner').innerHTML = p.guard_passed
       ? `<div class="prop-guard-banner prop-guard-ok"><span class="dot dot-green"></span><span>三维防漏检守护红线全部通过（倾斜/暗光稳健 + 死灯/串亮拦截正常）</span></div>`
-      : `<div class="prop-guard-banner prop-guard-warn"><span class="dot dot-red"></span><span>警告：防漏检红线未全部通过，请收紧阈值并点击「微调并重跑」确认无漏检！</span></div>`;
+      : `<div class="prop-guard-banner prop-guard-warn"><span class="dot dot-red"></span><span>${escHtml(p.guard_error || '验证未通过，请检查回归样本后重新测试')}</span></div>`;
     document.getElementById('prop-diagnosis').textContent = p.diagnosis || p.title || '';
 
     const img = document.getElementById('prop-proof-img');
@@ -2904,7 +3002,7 @@ async function openProposalArtifact(propOrId) {
       <label class="tweak-field"><span>色相容差 (°)</span><input type="number" id="tw-hue_diff_thresh" value="${ap.hue_diff_thresh ?? 24}" /></label>
       <label class="tweak-field" style="justify-content:flex-end;">
         <span style="display:flex;align-items:center;gap:6px;cursor:pointer;color:var(--text);">
-          <input type="checkbox" id="tw-disable_color_check" ${ap.disable_color_check ? 'checked' : ''} style="width:auto;" /> 单色免色检
+          <input type="checkbox" id="tw-disable_color_check" disabled style="width:auto;" /> 禁用色检（不可选）
         </span>
       </label>`;
 
@@ -2959,7 +3057,8 @@ async function approveActiveProposal() {
   } catch (e) {
     showToast(e.message, 4500);
   } finally {
-    btn.disabled = false; btn.textContent = '确认发布';
+    btn.disabled = AG.activeProposal.status !== 'pending' || !AG.activeProposal.guard_passed;
+    btn.textContent = '确认发布';
   }
 }
 
@@ -3499,6 +3598,14 @@ refreshAll().then(() => {
     const rid = sp.get('result_id') ? parseInt(sp.get('result_id')) : null;
     const fvid = sp.get('fp_video_id') ? parseInt(sp.get('fp_video_id')) : null;
     WB.fpVideoId = fvid;
+    const review = rid && fvid && AG.pendingProposals.find(p =>
+      p.result_id === rid && p.fp_video_id === fvid && p.model_code === mc
+    );
+    if (review) {
+      goView('analytics');
+      openProposalArtifact(review.id);
+      return;
+    }
     let thumb = '', reason = '';
     if (rid) {
       const hit = cacheResults.find(r => r.id === rid);
