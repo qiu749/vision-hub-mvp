@@ -25,3 +25,4 @@ edge_cache/
 .idea/
 .env
 .env.local
+/.maskflow-local/

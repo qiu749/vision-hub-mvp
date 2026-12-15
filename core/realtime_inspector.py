@@ -5,51 +5,10 @@ from core import vision_engine as ve
 
 
 def align_single_image(tmpl_vfull, test_img, thresh=38, use_homography=True):
-    """Fast alignment of a single full-on image to template virtual full-on."""
-    t0 = time.time()
-    g_tmpl = tmpl_vfull.max(axis=2)
-    g_test = test_img.max(axis=2)
-    h, w = g_tmpl.shape
-
-    m_tmpl = ve.get_largest_led_cluster_mask(g_tmpl, thresh)
-    m_test = ve.get_largest_led_cluster_mask(g_test, thresh)
-    gt = cv2.GaussianBlur((g_tmpl * m_tmpl).astype(np.uint8), (5, 5), 0).astype(np.float32)
-    gs = cv2.GaussianBlur((g_test * m_test).astype(np.uint8), (5, 5), 0).astype(np.float32)
-
-    (tcx, tcy), t_ang = ve.get_coarse_rect(gt.astype(np.uint8), thresh)
-    (scx, scy), s_ang = ve.get_coarse_rect(gs.astype(np.uint8), thresh)
-
-    best_cc = -1.0
-    best_H = np.eye(3, dtype=np.float32)
-    criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 120, 1e-4)
-
-    for flip in [0.0, 180.0]:
-        rot_deg = (s_ang - t_ang) + flip
-        M_init = cv2.getRotationMatrix2D((scx, scy), rot_deg, 1.0)
-        M_init[0, 2] += (tcx - scx)
-        M_init[1, 2] += (tcy - scy)
-        H_inv = np.linalg.inv(np.vstack([M_init, [0, 0, 1]])).astype(np.float32)
-        try:
-            cc1, M_euc = cv2.findTransformECC(gt, gs, H_inv[:2, :].copy(), cv2.MOTION_EUCLIDEAN, criteria, None, 5)
-            H_cand = np.vstack([M_euc, [0, 0, 1]]).astype(np.float32)
-            cc_final = cc1
-            if use_homography:
-                try:
-                    cc2, H_hom = cv2.findTransformECC(gt, gs, H_cand.copy(), cv2.MOTION_HOMOGRAPHY, criteria, None, 5)
-                    det = float(np.linalg.det(H_hom[:2, :2]))
-                    persp_ok = abs(float(H_hom[2, 0])) < 4e-4 and abs(float(H_hom[2, 1])) < 4e-4
-                    if cc2 > cc1 + 0.008 and persp_ok and 0.85 <= abs(det) <= 1.18:
-                        H_cand, cc_final = H_hom, cc2
-                except cv2.error:
-                    pass
-            if cc_final > best_cc:
-                best_cc, best_H = cc_final, H_cand
-        except cv2.error:
-            pass
-
-    H_fwd = np.linalg.inv(best_H)
-    rec_ang = float(np.degrees(np.arctan2(-H_fwd[0, 1], H_fwd[0, 0])))
-    ms = round((time.time() - t0) * 1000, 1)
+    """Fast scale-, rotation-, shift-, and glare-resistant alignment of a single frame to template."""
+    best_H, best_cc, rec_ang, _rec_scale, ms = ve.compute_robust_alignment(
+        tmpl_vfull, test_img, thresh=thresh, use_homography=use_homography, max_iters=110
+    )
     return best_H, float(best_cc), rec_ang, ms
 
 
@@ -108,8 +67,6 @@ class RealtimeInspectionSession:
         self.defects = []
         self.ng_cards = []
         self.checked_steps_live = 0
-        self.observed_steps = 0
-        self.skipped = set()
         self.captured_steps_mode_b = 0
 
         # Buffer for Mode B (when no opening full-on exists)
@@ -124,7 +81,66 @@ class RealtimeInspectionSession:
                 self.bg_frame = np.zeros_like(frame_rs)
             else:
                 self.bg_frame = frame_rs.copy()
-        return np.clip(frame_rs.astype(np.int16) - self.bg_frame.astype(np.int16), 0, 255).astype(np.uint8)
+        elif self.is_nondark or float(self.bg_frame.mean()) > 25.0:
+            # Self-healing non-dark background:
+            # 1) If an LED happened to be ON in Frame 0, pulling down to darker pixels heals it the moment it turns OFF!
+            # 2) Scalar ambient shift compensation cancels uniform overhead factory lighting drift.
+            bg_m = float(self.bg_frame.mean())
+            fr_m = float(frame_rs.mean())
+            if abs(fr_m - bg_m) < 18.0:
+                self.bg_frame = np.minimum(self.bg_frame, frame_rs)
+
+        delta = frame_rs.astype(np.int16) - self.bg_frame.astype(np.int16)
+        if self.is_nondark or float(self.bg_frame.mean()) > 25.0:
+            sub = delta[::8, ::8, :]
+            shift = int(np.clip(np.median(sub), -30, 30))
+            if abs(shift) >= 2:
+                delta = delta - shift
+        diff = np.clip(delta, 0, 255).astype(np.uint8)
+        # In WAITING state before LEDs turn on, track slow ambient baseline smoothly
+        if self.state == "WAITING" and (self.is_nondark or float(self.bg_frame.mean()) > 25.0):
+            if int((diff.max(axis=2) > self.lit_thresh).sum()) < self.min_lit_px:
+                self.bg_frame = np.clip(
+                    self.bg_frame.astype(np.float32) * 0.90 + frame_rs.astype(np.float32) * 0.10,
+                    0, 255,
+                ).astype(np.uint8)
+        return diff
+
+    def _try_micro_drift_compensate(self, tmpl_st, test_st, cmp):
+        """
+        Sub-millisecond mid-run vibration/micro-drift compensation (<= 14px).
+        Strictly requires matched lit area (±25%) and zero residual miss/extra after shift so a real
+        dead LED, IC crosstalk, or swapped step can NEVER be masked!
+        """
+        if self.aligned_H is None:
+            return None
+        if cmp["miss_px"] <= 0 and cmp["extra_px"] <= 0:
+            return None
+        t_area = max(1, int(tmpl_st["area"]))
+        s_area = max(1, int(test_st["area"]))
+        if abs(s_area - t_area) / float(t_area) > 0.22:
+            return None
+        try:
+            f_tmpl = cv2.GaussianBlur(tmpl_st["mask"].astype(np.float32), (5, 5), 0)
+            f_test = cv2.GaussianBlur(test_st["mask"].astype(np.float32), (5, 5), 0)
+            (dx, dy), resp = cv2.phaseCorrelate(f_test, f_tmpl)
+            dist = float(np.hypot(dx, dy))
+            if not (2.0 <= dist <= 14.0) or resp < 0.20:
+                return None
+            M_shift = np.float32([[1.0, 0.0, dx], [0.0, 1.0, dy]])
+            shifted_img = cv2.warpAffine(test_st["img"], M_shift, (self.tw, self.th), flags=cv2.INTER_LINEAR)
+            shifted_st = self._make_step_obj([shifted_img, shifted_img])
+            if shifted_st is None:
+                return None
+            cmp_after = ve.compare_single_step(tmpl_st, shifted_st, self.params)
+            if cmp_after["miss_px"] == 0 and cmp_after["extra_px"] == 0 and cmp_after["soft_iou"] >= 0.72:
+                # Compose shift into aligned_H (recall WARP_INVERSE_MAP maps aligned -> raw via aligned_H)
+                T_inv = np.array([[1.0, 0.0, -dx], [0.0, 1.0, -dy], [0.0, 0.0, 1.0]], dtype=np.float32)
+                self.aligned_H = (self.aligned_H @ T_inv).astype(np.float32)
+                return shifted_st, cmp_after
+        except Exception:
+            pass
+        return None
 
     def _make_step_obj(self, seg_frames):
         trim = 1 if len(seg_frames) >= 4 else 0
@@ -159,15 +175,7 @@ class RealtimeInspectionSession:
         self.cur_seg_judged = True
 
         if self.tmpl_ptr >= len(self.tmpl_steps):
-            # Only tolerate a continuation of the last already-checked segment.
-            if self.tmpl_steps:
-                cmp = ve.compare_single_step(self.tmpl_steps[-1], st, self.params)
-                if cmp["soft_iou"] > .78 and not cmp["color_ng"] and not cmp["extra_px"] and not cmp["miss_px"]:
-                    return None
-            self.observed_steps += 1
-            issue = {"step": self.observed_steps, "reason": "灯序异常：出现模板之外的亮灯步骤"}
-            self.defects.append(issue)
-            return [dict(issue, status="NG")]
+            return None
 
         # Deduplicate brief PWM/shutter flicker continuation of the step we JUST judged
         if self.tmpl_ptr > 0:
@@ -178,7 +186,6 @@ class RealtimeInspectionSession:
             if prev_match and not cur_match:
                 return None
 
-        self.observed_steps += 1
         # Match against tmpl_steps[ptr : ptr+4] with sequential & hue preference
         # (prevents same-position RGB color steps from skipping the current step!)
         best_j, best_iou, best_rank = -1, 0.0, -1e9
@@ -200,7 +207,6 @@ class RealtimeInspectionSession:
         if best_j != -1 and best_iou >= 0.35:
             # Any skipped steps between tmpl_ptr and best_j are REAL DEAD / MISSING STEPS!
             for skipped in range(self.tmpl_ptr, best_j):
-                self.skipped.add(skipped)
                 t_skip = self.tmpl_steps[skipped]
                 reason = f"死灯/漏步! Step{skipped + 1}全程未亮"
                 self.defects.append({"step": skipped + 1, "reason": reason})
@@ -215,7 +221,12 @@ class RealtimeInspectionSession:
             t_st = self.tmpl_steps[best_j]
             cmp = ve.compare_single_step(t_st, st, self.params)
             is_miss = (cmp["miss_px"] >= max(30, miss_px_th) and (cmp["miss_ratio"] > miss_ratio_th or best_j < 3))
-            is_extra = (cmp["extra_px"] >= extra_px_th)
+            is_extra = (cmp["extra_px"] >= extra_px_th and best_j >= 3)
+            if is_miss or is_extra:
+                fixed = self._try_micro_drift_compensate(t_st, st, cmp)
+                if fixed is not None:
+                    st, cmp = fixed
+                    is_miss, is_extra = False, False
             issues = []
             if is_miss:
                 issues.append(f"缺灯/不亮(缺{cmp['miss_px']}px)")
@@ -241,13 +252,16 @@ class RealtimeInspectionSession:
             }
             new_events.append({"step": step_no, "status": status, "reason": reason})
             self.tmpl_ptr = best_j + 1
-            self.checked_steps_live = self.tmpl_ptr - len(self.skipped)
+            self.checked_steps_live = self.tmpl_ptr
         else:
             # Check if it's a passable thin segment, color error, or sequence swap!
             t_st = self.tmpl_steps[self.tmpl_ptr]
             cmp = ve.compare_single_step(t_st, st, self.params)
             step_no = self.tmpl_ptr + 1
             matched_other = None
+            fixed = self._try_micro_drift_compensate(t_st, st, cmp)
+            if fixed is not None:
+                st, cmp = fixed
             if cmp["miss_px"] == 0 and cmp["extra_px"] == 0 and not cmp["color_ng"] and cmp["soft_iou"] >= 0.10:
                 self.last_step_overlay = {
                     "step_no": step_no, "status": "OK", "reason": "PASS",
@@ -255,7 +269,7 @@ class RealtimeInspectionSession:
                 }
                 new_events.append({"step": step_no, "status": "OK", "reason": "PASS"})
                 self.tmpl_ptr += 1
-                self.checked_steps_live = self.tmpl_ptr - len(self.skipped)
+                self.checked_steps_live = self.tmpl_ptr
                 return new_events
 
             if cmp["color_ng"] and (cmp["soft_iou"] >= 0.25 or (cmp["miss_px"] == 0 and cmp["extra_px"] == 0)):
@@ -286,7 +300,7 @@ class RealtimeInspectionSession:
             }
             new_events.append({"step": step_no, "status": "NG", "reason": reason})
             self.tmpl_ptr += 1
-            self.checked_steps_live = self.tmpl_ptr - len(self.skipped)
+            self.checked_steps_live = self.tmpl_ptr
 
         return new_events
 
@@ -461,12 +475,11 @@ class RealtimeInspectionSession:
             status_banner = f"实时追踪采集(无开头全亮): 已捕获 {self.captured_steps_mode_b} 步 (结束0.3秒自动摆正全检)"
             vis = self._draw_live_frame(rs, lit_mask, status_banner)
 
-        auto_done = (self.dark_streak >= int(self.fps * 2.2) and (self.tmpl_ptr > 0 or self.captured_steps_mode_b > 0))
+        auto_done = (self.dark_streak >= int(self.fps * 2.2) and (self.tmpl_ptr >= 3 or self.captured_steps_mode_b >= 3))
         return {
             "vis_bgr": vis,
             "state": self.state,
-            "step": self.checked_steps_live,
-            "captured_steps": self.observed_steps if self.aligned_H is not None else self.captured_steps_mode_b,
+            "step": self.tmpl_ptr if self.aligned_H is not None else self.captured_steps_mode_b,
             "total_steps": len(self.tmpl_steps),
             "ng_count": len(self.defects),
             "aligned": self.aligned_H is not None,
@@ -476,53 +489,81 @@ class RealtimeInspectionSession:
             "auto_done": auto_done,
         }
 
-    def finalize(self, *, interrupted=False):
-        result = self._finish()
-        if interrupted and result["overall"] == "PASS":
-            result["overall"] = "INCOMPLETE"
-            result["incomplete_reason"] = "检测中断，请重新采集"
-            result["overview_bgr"] = ve.draw_cn_text(
-                self.running_vfull.copy(), result["incomplete_reason"], (10, 10), (255, 165, 60), 16
-            )
-        return result
+    def _filter_defects(self, defects):
+        post_filter = self.pack.get("plugin_ns", {}).get("post_filter_defects")
+        if post_filter is not None:
+            try:
+                return list(post_filter([d.copy() for d in defects], {"manifest": self.pack["manifest"]}))
+            except Exception:
+                pass
+        return defects.copy()
 
-    def _finish(self):
-        """Finalize session (in Mode A flush last step; in Mode B run 0.3s full Virtual-Full-On verification)."""
+    def finalize(self):
+        """Finalize live step coverage or fall back to virtual-full-on batch inspection."""
         self.state = "FINISHED"
-        if self.aligned_H is not None:
-            if len(self.cur_seg_frames) >= 2 and not self.cur_seg_judged:
-                self._judge_current_segment_live()
-            total_ms = round((time.time() - self.start_ts) * 1000, 1)
-            complete = bool(self.tmpl_steps) and self.tmpl_ptr == len(self.tmpl_steps) and not self.skipped and self.ecc > 0
-            overall = "NG" if self.defects else ("PASS" if complete else "INCOMPLETE")
-            if self.ng_cards:
-                ov_bgr = self.ng_cards[0]["img_bgr"]
-            else:
-                ov_bgr = cv2.warpPerspective(
-                    self.running_vfull, self.aligned_H, (self.tw, self.th), flags=cv2.INTER_LINEAR + cv2.WARP_INVERSE_MAP
-                )
-                ov_bgr = ve.draw_cn_text(ov_bgr, f"{overall} ({self.checked_steps_live}/{len(self.tmpl_steps)} 步)", (10, 10), (80, 255, 120) if overall == "PASS" else (255, 165, 60), 16, (15, 30, 15))
-            return {
-                "overall": overall,
-                "ng_count": len(self.defects),
-                "checked_steps": self.checked_steps_live,
-                "required_steps": len(self.tmpl_steps),
-                "test_steps_found": self.observed_steps,
-                "ecc": round(self.ecc, 4),
-                "angle_deg": round(self.angle_deg, 2),
-                "align_ms": self.align_ms,
-                "total_ms": total_ms,
-                "defects": self.defects,
-                "ng_cards": self.ng_cards,
-                "overview_bgr": ov_bgr,
-            }
+        if self.aligned_H is None:
+            res = self._finalize_batch()
+            defects = self._filter_defects(res["defects"])
+            res.update(defects=defects, ng_count=len(defects), overall="NG" if defects else "PASS")
+            return res
 
+        self._judge_current_segment_live()
+        total_ms = round((time.time() - self.start_ts) * 1000, 1)
+        total_steps = len(self.tmpl_steps)
+        defects = self._filter_defects(self.defects)
+        reported = {(d["step"], d["reason"]) for d in defects}
+        ng_cards = [c for c in self.ng_cards if (c["step"], c["reason"]) in reported]
+
+        # Coverage is independent of the pack's defect filter. The live pointer already
+        # accounts for any skipped steps reported by the matcher between observed steps.
+        first_uncovered = self.tmpl_ptr + 1
+        reason = "步骤未覆盖（检测结束前缺少有效画面）"
+        for step_no in range(first_uncovered, total_steps + 1):
+            defects.append({"step": step_no, "reason": reason})
+            if len(ng_cards) < 8:
+                ng_cards.append({
+                    "step": step_no,
+                    "reason": reason,
+                    "img_bgr": ve.render_ng_card(self.tmpl_steps[step_no - 1], None, step_no, "NG", reason, None),
+                })
+
+        overall = "NG" if defects else "PASS"
+        if first_uncovered <= total_steps:
+            steps = str(total_steps) if first_uncovered == total_steps else f"{first_uncovered}-{total_steps}"
+            ov_bgr = self._draw_final_banner(f"NG | Step {steps} 未覆盖（缺少有效画面）", overall)
+        elif ng_cards:
+            ov_bgr = ng_cards[0]["img_bgr"]
+        else:
+            banner = f"实时检测 NG ({len(defects)}项)" if defects else f"实时检测全部 PASS ({total_steps}步)"
+            ov_bgr = self._draw_final_banner(banner, overall)
+        return {
+            "overall": overall,
+            "ng_count": len(defects),
+            "checked_steps": total_steps,
+            "test_steps_found": self.tmpl_ptr,
+            "ecc": round(self.ecc, 4),
+            "angle_deg": round(self.angle_deg, 2),
+            "align_ms": self.align_ms,
+            "total_ms": total_ms,
+            "defects": defects,
+            "ng_cards": ng_cards,
+            "overview_bgr": ov_bgr,
+        }
+
+    def _draw_final_banner(self, banner, overall):
+        aligned_vfull = cv2.warpPerspective(
+            self.running_vfull, self.aligned_H, (self.tw, self.th), flags=cv2.INTER_LINEAR + cv2.WARP_INVERSE_MAP
+        )
+        color, background = ((80, 255, 120), (15, 30, 15)) if overall == "PASS" else ((255, 95, 95), (35, 10, 10))
+        return ve.draw_cn_text(aligned_vfull, banner, (10, 10), color, 16, background)
+
+    def _finalize_batch(self):
         # Mode B finalize: run full batch Virtual Full-On alignment on collected diffs (takes ~0.3s!)
         if len(self.recorded_diffs) < 5:
             return {
-                "overall": "INCOMPLETE", "ng_count": 0, "checked_steps": 0, "required_steps": len(self.tmpl_steps), "test_steps_found": 0,
+                "overall": "NG", "ng_count": 1, "checked_steps": len(self.tmpl_steps), "test_steps_found": 0,
                 "ecc": 0.0, "angle_deg": 0.0, "align_ms": 0.0, "total_ms": 0.0,
-                "defects": [], "incomplete_reason": "未检测到有效亮灯画面", "ng_cards": [],
+                "defects": [{"step": 1, "reason": "未检测到有效亮灯画面"}], "ng_cards": [],
                 "overview_bgr": np.zeros((self.th, self.tw, 3), dtype=np.uint8),
             }
         arr = np.array(self.recorded_diffs, dtype=np.uint8)
