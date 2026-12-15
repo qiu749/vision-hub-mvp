@@ -188,6 +188,12 @@
   .btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.08); border-color: rgba(255,255,255,.22); }
   .btn:active:not(:disabled) { transform: scale(0.972); }
   .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .btn.btn-disabled-explain {
+    opacity: .55;
+    border-color: rgba(239,68,68,.45) !important;
+    color: #fca5a5 !important;
+    background: rgba(239,68,68,.08) !important;
+  }
   .btn-primary {
     background: var(--primary);
     border-color: var(--primary);
@@ -4073,7 +4079,16 @@ async function openProposalArtifact(propOrId) {
     document.getElementById('prop-approve-foot').style.display = (p.status === 'pending') ? 'flex' : 'none';
     const appBtn = document.getElementById('prop-approve-btn');
     if (appBtn) {
+      // Fail-closed: 守护红线未全绿时禁用批准，前端不提供放行路径。
+      const failed = (p.matrix || []).filter(c => c.critical !== false && !c.passed);
+      const blocked = !p.guard_passed || failed.length > 0;
       appBtn.textContent = p.proposal_kind === 'new_scene' ? '批准生成 V1.0' : '批准发布';
+      appBtn.disabled = blocked;
+      appBtn.title = blocked
+        ? `防漏检红线未全过（${failed.length} 项未通过：${failed.slice(0,2).map(c => c.label || c.key).join('、') || '守护矩阵未通过'}），禁止发布。请补样图 / 重训 / 调参后复测。`
+        : '';
+      if (blocked) appBtn.classList.add('btn-disabled-explain');
+      else appBtn.classList.remove('btn-disabled-explain');
     }
   } catch (e) {
     showToast('加载提案失败: ' + e.message, 4000);
@@ -4193,7 +4208,10 @@ async function retestActiveProposal() {
 
 async function approveActiveProposal() {
   if (!AG.activeProposal) return;
-  if (!AG.activeProposal.guard_passed && !confirm('当前提案存在未通过的防漏检红线项，确认仍要人工放行发布吗？')) {
+  // Fail-closed: 前端同样拦截，红线未全绿不提供任何放行路径（后端亦有硬校验）。
+  const failed = (AG.activeProposal.matrix || []).filter(c => c.critical !== false && !c.passed);
+  if (!AG.activeProposal.guard_passed || failed.length > 0) {
+    showToast('防漏检红线未全过，禁止发布。请补样图 / 重训 / 调参后复测全绿再审批。', 4500);
     return;
   }
   const btn = document.getElementById('prop-approve-btn');
