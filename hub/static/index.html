@@ -1210,6 +1210,67 @@
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
   }
+
+  /* DEEP LEARNING STUDIO */
+  .nav-deep svg { color: #a78bfa; opacity: 1; }
+  .nav-deep-cnt { color: #a78bfa !important; font-weight: 600; }
+  .dl-hero {
+    position: relative; overflow: hidden; border-radius: 12px; padding: 18px 20px; margin-bottom: 14px;
+    background: radial-gradient(1100px 180px at 8% -30%, rgba(139,92,246,.28), transparent 60%),
+                linear-gradient(120deg, #171334, #0e1424 55%, #0b1220);
+    border: 1px solid rgba(139,92,246,.3);
+  }
+  .dl-hero::after {
+    content: ''; position: absolute; right: -40px; top: -50px; width: 220px; height: 220px; border-radius: 50%;
+    background: radial-gradient(circle, rgba(167,139,250,.18), transparent 65%); pointer-events: none;
+  }
+  .dl-hero-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .dl-hero h2 { font-size: 17px; letter-spacing: .2px; display: flex; align-items: center; gap: 9px; }
+  .dl-hero h2 .dl-mark {
+    display: inline-grid; place-items: center; width: 26px; height: 26px; border-radius: 7px; font-size: 13px;
+    background: linear-gradient(135deg, #8b5cf6, #6366f1); color: #fff; box-shadow: 0 4px 14px rgba(139,92,246,.4);
+  }
+  .dl-hero p { color: var(--text-2); font-size: 12.5px; margin: 7px 0 0; max-width: 720px; line-height: 1.65; }
+  .dl-hero-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .dl-chip-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+  .dl-chip {
+    display: flex; align-items: center; gap: 7px; padding: 7px 11px; border-radius: 8px; font-size: 11.5px;
+    background: rgba(255,255,255,.045); border: 1px solid var(--border); color: var(--text-2);
+  }
+  .dl-chip b { color: var(--text); font-size: 12.5px; }
+  .dl-chip .dot { width: 7px; height: 7px; border-radius: 50%; background: #64748b; box-shadow: 0 0 0 3px rgba(100,116,139,.15); }
+  .dl-chip .dot.on { background: #4ade80; box-shadow: 0 0 0 3px rgba(74,222,128,.18); }
+  .dl-chip .dot.off { background: #475569; }
+  .dl-grid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(300px, .85fr); gap: 14px; align-items: start; }
+  .dl-panel { border: 1px solid var(--border); border-radius: 10px; background: var(--surface); padding: 14px; display: grid; gap: 11px; }
+  .dl-panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .dl-panel-head h3 { margin: 0; font-size: 13.5px; }
+  .dl-empty { color: var(--muted); font-size: 12px; padding: 20px 8px; text-align: center; line-height: 1.7; }
+  .dl-step-list { display: grid; gap: 8px; }
+  .dl-step {
+    display: grid; grid-template-columns: 26px 1fr auto; gap: 10px; align-items: center;
+    padding: 10px 12px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border);
+  }
+  .dl-step.done { border-color: rgba(74,222,128,.35); }
+  .dl-step.active { border-color: rgba(139,92,246,.5); background: rgba(139,92,246,.07); }
+  .dl-step-no {
+    width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; font-weight: 700;
+    background: rgba(255,255,255,.06); color: var(--text-2);
+  }
+  .dl-step.done .dl-step-no { background: rgba(74,222,128,.16); color: #4ade80; }
+  .dl-step.active .dl-step-no { background: #8b5cf6; color: #fff; }
+  .dl-step-t { font-size: 12.5px; font-weight: 600; }
+  .dl-step-d { font-size: 11px; color: var(--text-2); }
+  .dl-flow { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11.5px; color: var(--muted); margin-top: 4px; }
+  .dl-flow .node { padding: 5px 9px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); }
+  .dl-flow .arrow { color: #64748b; }
+  .dl-mini-kpi { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .dl-mini-kpi .k { padding: 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); }
+  .dl-mini-kpi .k .l { font-size: 10.5px; color: var(--muted); }
+  .dl-mini-kpi .k .v { font-size: 17px; font-weight: 700; margin-top: 2px; }
+  .dl-guide { font-size: 11.5px; color: var(--text-2); line-height: 1.8; }
+  .dl-guide code { background: rgba(139,92,246,.14); color: #c4b5fd; padding: 1px 5px; border-radius: 4px; font-size: 11px; }
+  @media (max-width: 980px) { .dl-grid { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
@@ -1231,6 +1292,10 @@
   <div class="nav-item" data-view="results" onclick="goView('results')">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
     <span>检测记录</span><span class="cnt" id="nav-res-cnt">0</span>
+  </div>
+  <div class="nav-item nav-deep" data-view="deep" onclick="goView('deep')">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2a7 7 0 0 0-7 7c0 3 2 5 3 7 .5 1 .5 2 .5 3h7c0-1 0-2 .5-3 1-2 3-4 3-7a7 7 0 0 0-7-7z"/><path d="M9.5 21h5"/><path d="M10 21v-2"/><path d="M14 21v-2"/><circle cx="12" cy="9" r="2.2"/></svg>
+    <span>深度学习</span><span class="cnt nav-deep-cnt" id="nav-deep-cnt"></span>
   </div>
   <div class="nav-item" data-view="analytics" onclick="goView('analytics')">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v3m0 12v3M3 12h3m12 0h3"/><circle cx="12" cy="12" r="4"/></svg>
@@ -1743,6 +1808,59 @@
         <div class="integ-row"><span>D09 质量数据宽表同步</span><span class="tag">已预留</span></div>
       </div>
     </div>
+
+    <!-- VIEW 7: DEEP LEARNING STUDIO -->
+    <div id="view-deep" class="view">
+      <div class="dl-hero">
+        <div class="dl-hero-top">
+          <h2><span class="dl-mark">✦</span> 深度学习训练工厂 <span class="tag tag-blue" style="font-size:10.5px;">SAM3 + YOLO11 + ONNX</span></h2>
+          <div class="dl-hero-actions">
+            <button class="btn btn-primary btn-sm" onclick="openMaskFlowTraining()">+ 从样图训练模型</button>
+            <button class="btn btn-sm" id="dl-refresh-btn" onclick="refreshDeepView(true)">刷新任务</button>
+          </div>
+        </div>
+        <p>从几张样图出发，SAM3 自动试标 → 你只需复核 → 本机 Metal 自动训练 YOLO11 → 导出 ONNX → 自动成包并跑守护门禁。模型不达标会被自动拦截，绝不带病上线。</p>
+        <div class="dl-chip-row" id="dl-status-chips">
+          <span class="dl-chip"><span class="dot off" id="dl-dot-mf"></span><span>MaskFlow 平台</span><b id="dl-mf-state">检测中…</b></span>
+          <span class="dl-chip"><span class="dot off" id="dl-dot-trainer"></span><span>本机训练器</span><b id="dl-trainer-state">—</b></span>
+          <span class="dl-chip"><span class="dot off" id="dl-dot-sam"></span><span>SAM3 标注引擎</span><b id="dl-sam-state">—</b></span>
+          <span class="dl-chip"><span class="dot off" id="dl-dot-jobs"></span><span>训练任务</span><b id="dl-jobs-state">—</b></span>
+        </div>
+      </div>
+
+      <div class="dl-grid">
+        <div class="dl-panel" id="dl-jobs-panel">
+          <div class="dl-panel-head">
+            <h3>训练任务</h3>
+            <span class="tag" id="dl-jobs-tag" style="font-size:10.5px;">实时同步</span>
+          </div>
+          <div id="dl-jobs-list"><div class="dl-empty">正在加载训练任务…</div></div>
+        </div>
+
+        <div style="display:grid;gap:14px;align-content:start;">
+          <div class="dl-panel">
+            <div class="dl-panel-head"><h3>闭环进度</h3><span id="dl-stage-badge" class="tag" style="font-size:10.5px;">—</span></div>
+            <div class="dl-step-list" id="dl-steps"></div>
+            <div class="dl-flow">
+              <span class="node">样图</span><span class="arrow">→</span><span class="node">SAM3 试标</span><span class="arrow">→</span>
+              <span class="node">复核补样</span><span class="arrow">→</span><span class="node">YOLO11 训练</span><span class="arrow">→</span>
+              <span class="node">ONNX 成包</span><span class="arrow">→</span><span class="node">守护门禁</span>
+            </div>
+          </div>
+          <div class="dl-panel">
+            <div class="dl-panel-head"><h3>数据集概览</h3></div>
+            <div class="dl-mini-kpi" id="dl-mini-kpi">
+              <div class="k"><div class="l">图片总数</div><div class="v" id="dl-k-imgs">—</div></div>
+              <div class="k"><div class="l">训练 / 验证</div><div class="v" id="dl-k-split">—</div></div>
+              <div class="k"><div class="l">目标类别</div><div class="v" id="dl-k-classes">—</div></div>
+            </div>
+            <div class="dl-guide" id="dl-guide">
+              提示：每类建议至少 <code>50 张</code>真实样图并训练 <code>≥30 epochs</code>，模型才有实用精度。当前演示仅用于验证平台链路。
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -1792,6 +1910,7 @@ const VIEW_TITLES = {
   overview: '总览',
   studio: '料号与算法',
   results: '检测记录',
+  deep: '深度学习',
   analytics: 'AI 助手',
   settings: '引擎配置',
 };
@@ -1839,8 +1958,121 @@ function goView(v) {
   if (defTools) defTools.style.display = isAg ? 'none' : 'flex';
   if (agTitle) agTitle.style.display = (isAg && agTitle.textContent) ? 'inline' : 'none';
   if (v === 'settings') loadAgentCfg();
+  if (v === 'deep') refreshDeepView(true);
   if (isAg) initQualityAgent();
   refreshAll();
+}
+
+/* ===== DEEP LEARNING STUDIO VIEW ===== */
+let _dlTimer = null;
+const _DL_STAGES = [
+  { key: 'uploading',   t: '样图上传',     d: '合成板 / 真实场景图片导入 MaskFlow' },
+  { key: 'pilot',       t: 'SAM3 试标校准', d: '1 张图自动试点，先看能不能找准目标' },
+  { key: 'annotating',  t: '批量标注复核', d: '全量自动标注，人工只需确认 / 补标' },
+  { key: 'training',    t: 'YOLO11 训练',  d: '本机 Metal (MPS) 真训练，导出 ONNX' },
+  { key: 'packaging',   t: 'ONNX 自动成包', d: '拉回模型打包，跑守护矩阵验收' },
+  { key: 'completed',   t: '待审批发布',   d: '提案生成，人工批准后才灰度上线' },
+];
+function _dlStageIndex(job) {
+  if (!job) return -1;
+  const s = job.status || '';
+  if (s === 'completed') return 5;
+  if (s === 'packaging') return 4;
+  if (s === 'training' || s === 'preparing') return 3;
+  if (s === 'annotating' || s === 'needs_review' || s === 'needs_samples' || s === 'needs_weights') return 2;
+  if (s === 'pilot_ready' || s === 'pilot_annotating' || s === 'refining_pilot') return 1;
+  if (s === 'queued' || s === 'uploading') return 0;
+  return 0;
+}
+function _dlSetChip(dotId, stateId, on, text) {
+  const dot = document.getElementById(dotId), st = document.getElementById(stateId);
+  if (dot) { dot.classList.toggle('on', !!on); dot.classList.toggle('off', !on); }
+  if (st) st.textContent = text;
+}
+async function refreshDeepView(force = false) {
+  const view = document.getElementById('view-deep');
+  const visible = view && view.classList.contains('active');
+  if (!visible && !force) return;
+  clearTimeout(_dlTimer);
+  try {
+    const [jobsData, sysHealth] = await Promise.all([
+      api('/api/maskflow/jobs').catch(() => ({ configured: false, jobs: [] })),
+      api('/api/system/health').catch(() => null),
+    ]);
+    const jobs = jobsData.jobs || [];
+    const configured = !!jobsData.configured;
+    // 状态 chips
+    _dlSetChip('dl-dot-mf', 'dl-mf-state', configured, configured ? '已接入 ' + (jobsData.web_url || '') : '未配置');
+    _dlSetChip('dl-dot-trainer', 'dl-trainer-state', !!(sysHealth && !sysHealth.low_disk_warning), configured ? '就绪' : '—');
+    _dlSetChip('dl-dot-sam', 'dl-sam-state', configured, configured ? '已挂载' : '—');
+    const activeJobs = jobs.filter(j => !['completed', 'failed', 'cancelled'].includes(j.status));
+    _dlSetChip('dl-dot-jobs', 'dl-jobs-state', jobs.length > 0, `${jobs.length} 个任务${activeJobs.length ? ' · ' + activeJobs.length + ' 进行中' : ''}`);
+    const navCnt = document.getElementById('nav-deep-cnt');
+    if (navCnt) navCnt.textContent = activeJobs.length ? String(activeJobs.length) : '';
+
+    // 任务卡片
+    const list = document.getElementById('dl-jobs-list');
+    if (list) {
+      if (!jobs.length) {
+        list.innerHTML = `<div class="dl-empty">还没有训练任务。<br/>点击右上角「从样图训练模型」开始第一个深度学习闭环。</div>`;
+      } else {
+        list.innerHTML = jobs.map(j => {
+          const s = j.status || '';
+          const idx = _dlStageIndex(j);
+          const busy = ['queued','uploading','pilot_annotating','annotating','preparing','training','packaging'].includes(s);
+          const tagCls = s === 'completed' ? 'tag-pass' : s === 'failed' ? 'tag-ng'
+            : ['needs_review','pilot_ready','needs_samples','needs_weights'].includes(s) ? 'tag-warn' : 'tag-blue';
+          const metrics = Object.entries(j.metrics || {}).map(([k,v]) => `${k} ${Number(v).toFixed(3)}`).join(' · ');
+          return `<article style="border:1px solid var(--border);border-radius:9px;padding:12px;background:var(--bg);display:grid;gap:8px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+              <strong style="font-size:13px;display:flex;align-items:center;gap:7px;">${busy ? '<span class="spinner"></span>' : ''}任务 #${j.id} · ${escHtml(j.model_code || '')}</strong>
+              <span class="tag ${tagCls}" style="font-size:10.5px;">${escHtml(maskflowJobStatus[s] || j.stage_label || s)}</span>
+            </div>
+            <div style="font-size:11.5px;color:var(--text-2);">${escHtml(j.detail || '')}</div>
+            ${s === 'training' && j.epochs ? `<div style="font-size:11px;color:var(--text-2);">Epoch ${Number(j.epoch||0)} / ${Number(j.epochs)}</div>` : ''}
+            ${metrics ? `<div style="font-size:11px;color:var(--muted);">指标：${escHtml(metrics)}</div>` : ''}
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              ${j.pilot_preview_url ? `<button class="btn btn-xs" onclick="openImgModal('SAM3 试标预览 (任务 #${j.id})', '${escHtml(j.pilot_preview_url)}')">看试标预览</button>` : ''}
+              ${j.review_url ? `<a class="btn btn-xs" href="${escHtml(j.review_url)}" target="_blank" rel="noopener noreferrer">打开 MaskFlow 复核 ↗</a>` : ''}
+              ${(j.downloads || []).includes('onnx') ? `<a class="btn btn-xs" href="/api/maskflow/jobs/${j.id}/download/onnx">下载 ONNX</a>` : ''}
+              ${j.auto_pack?.proposal_id ? `<button class="btn btn-xs" onclick="closeModal();goView('analytics');if(typeof openProposalArtifact==='function')openProposalArtifact(${j.auto_pack.proposal_id})">查看提案 #${j.auto_pack.proposal_id}</button>` : ''}
+            </div>
+          </article>`;
+        }).join('');
+      }
+    }
+
+    // 闭环步骤（取最新任务）
+    const latest = jobs[0];
+    const stepHost = document.getElementById('dl-steps');
+    const stageBadge = document.getElementById('dl-stage-badge');
+    if (stepHost) {
+      const cur = _dlStageIndex(latest);
+      stepHost.innerHTML = _DL_STAGES.map((st, i) => {
+        const cls = i < cur ? 'done' : i === cur ? 'active' : '';
+        const mark = i < cur ? '✓' : (i + 1);
+        return `<div class="dl-step ${cls}"><span class="dl-step-no">${mark}</span><span><span class="dl-step-t">${st.t}</span><br/><span class="dl-step-d">${st.d}</span></span><span>${i < cur ? '完成' : i === cur ? '进行中' : '待开始'}</span></div>`;
+      }).join('');
+    }
+    if (stageBadge && latest) stageBadge.textContent = '最新任务 #' + latest.id;
+
+    // 数据集概览
+    const r = latest?.readiness || {};
+    const set = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = v; };
+    set('dl-k-imgs', r.images ?? '—');
+    set('dl-k-split', r.train != null ? `${r.train} / ${r.val}` : '—');
+    set('dl-k-classes', r.classes?.length ?? '—');
+    const guide = document.getElementById('dl-guide');
+    if (guide && r.suggestions?.length) {
+      guide.innerHTML = r.suggestions.map(s => `· ${escHtml(s)}`).join('<br/>') +
+        `<br/><br/>每类建议至少 <code>50 张</code>真实样图并训练 <code>≥30 epochs</code>，模型才有实用精度。`;
+    }
+  } catch (e) {
+    const list = document.getElementById('dl-jobs-list');
+    if (list) list.innerHTML = `<div class="dl-empty">加载失败：${escHtml(e.message)}</div>`;
+  } finally {
+    if (visible) _dlTimer = setTimeout(() => refreshDeepView(false), 6000);
+  }
 }
 
 function openModal(title, html) {

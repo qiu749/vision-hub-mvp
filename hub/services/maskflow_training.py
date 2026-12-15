@@ -1332,7 +1332,7 @@ def _auto_package_completed_job(client, job, state):
                     title, diagnosis, input_intent, media_path, draft_zip_path, plugin_code,
                     after_params_json, matrix_json, timeline_json, guard_passed, overview_rel,
                     session_id, status, created_at, updated_at)
-                   VALUES (?,0,'NEW','surface_defect','new_scene','maskflow_auto',?,?,?,?,?,'',?,?,?,?,?,?,?,'pending',?,?)""",
+                   VALUES (?,0,'NEW','surface_defect','new_scene','maskflow_auto',?,?,?,?,?,'',?,?,?,?,?,?,'pending',?,?)""",
                 (
                     model_code, f"{model_code} ONNX 深度学习方案 (#{job['id']})", diag,
                     "、".join(label_names), ref_path, draft_zip_path,
