@@ -4,6 +4,8 @@ import time
 import shutil
 import base64
 import datetime
+import uuid
+from contextlib import closing
 from typing import Optional
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
@@ -12,9 +14,18 @@ from pydantic import BaseModel
 
 from hub import db
 from hub import agent_runner
+from hub import release_gate
 from hub import quality_agent
 from core import vision_engine as ve
 from core import pack_manager as pm
+
+
+def _validate_release(path, model):
+    try:
+        release_gate.require_pack(path, model)
+    except Exception as e:
+        raise HTTPException(409, f"未通过发布校验：{e}") from e
+
 
 db.init_db()
 
@@ -64,6 +75,9 @@ class HeartbeatReq(BaseModel):
 
 
 class ReportResultReq(BaseModel):
+    inspection_id: Optional[str] = None
+    captured_at: Optional[datetime.datetime] = None
+    required_steps: Optional[int] = None
     station_id: str
     sn: str
     model_code: str
@@ -111,7 +125,7 @@ class AnalyticsAskReq(BaseModel):
 def _compute_quality_analytics() -> dict:
     """Aggregate real-time factory quality metrics straight from SQLite."""
     conn = db.get_conn()
-    results = [dict(r) for r in conn.execute("SELECT * FROM results ORDER BY id DESC LIMIT 300").fetchall()]
+    results = [dict(r) for r in conn.execute("SELECT * FROM results ORDER BY created_at DESC, id DESC LIMIT 300").fetchall()]
     packs = [dict(r) for r in conn.execute("SELECT model_code, version, step_count, status, source, created_at FROM packs ORDER BY id DESC").fetchall()]
     stations = [dict(r) for r in conn.execute("SELECT station_id, loaded_model, loaded_version, last_heartbeat FROM stations").fetchall()]
     fp_vids = conn.execute("SELECT COUNT(*) FROM videos WHERE video_type='fp_sample'").fetchone()[0]
@@ -119,9 +133,9 @@ def _compute_quality_analytics() -> dict:
 
     total = len(results)
     pass_cnt = sum(1 for r in results if r["overall"] == "PASS")
-    ng_cnt = total - pass_cnt
+    ng_cnt = sum(r["overall"] == "NG" for r in results)
     fp_cnt = sum(1 for r in results if r.get("flagged_fp"))
-    yield_rate = round(pass_cnt * 100.0 / total, 1) if total else 100.0
+    yield_rate = round(pass_cnt * 100.0 / (pass_cnt + ng_cnt), 1) if pass_cnt + ng_cnt else 0.0
 
     by_model = {}
     by_station = {}
@@ -134,7 +148,7 @@ def _compute_quality_analytics() -> dict:
         m["total"] += 1
         if r["overall"] == "PASS":
             m["pass"] += 1
-        else:
+        elif r["overall"] == "NG":
             m["ng"] += 1
         if r.get("flagged_fp"):
             m["fp"] += 1
@@ -144,7 +158,7 @@ def _compute_quality_analytics() -> dict:
         s["total"] += 1
         if r["overall"] == "PASS":
             s["pass"] += 1
-        else:
+        elif r["overall"] == "NG":
             s["ng"] += 1
 
         try:
@@ -172,13 +186,17 @@ def _compute_quality_analytics() -> dict:
 
     model_list = []
     for m in by_model.values():
-        m["yield_rate"] = round(m["pass"] * 100.0 / m["total"], 1) if m["total"] else 0.0
+        valid = m["pass"] + m["ng"]
+        m["incomplete"] = m["total"] - valid
+        m["yield_rate"] = round(m["pass"] * 100.0 / valid, 1) if valid else 0.0
         model_list.append(m)
     model_list.sort(key=lambda x: (-x["total"], x["yield_rate"]))
 
     station_list = []
     for s in by_station.values():
-        s["yield_rate"] = round(s["pass"] * 100.0 / s["total"], 1) if s["total"] else 0.0
+        valid = s["pass"] + s["ng"]
+        s["incomplete"] = s["total"] - valid
+        s["yield_rate"] = round(s["pass"] * 100.0 / valid, 1) if valid else 0.0
         station_list.append(s)
 
     top_defects = [{"category": k, "count": v} for k, v in sorted(defect_types.items(), key=lambda kv: -kv[1])[:6]]
@@ -188,6 +206,7 @@ def _compute_quality_analytics() -> dict:
         "total": total,
         "pass": pass_cnt,
         "ng": ng_cnt,
+        "incomplete": total - pass_cnt - ng_cnt,
         "yield_rate": yield_rate,
         "flagged_fp": fp_cnt,
         "fp_videos": fp_vids,
@@ -221,11 +240,11 @@ async def ask_quality_agent(req: AnalyticsAskReq):
     def build_grounded_answer() -> str:
         lines = []
         if any(k in q for k in ["简报", "汇总", "总结", "总览", "今天", "整体", "良率"]):
-            lines.append(f"【全厂质检概览】累计检测 {stats['total']} 块板（PASS {stats['pass']} / NG {stats['ng']}），综合直通良率 {stats['yield_rate']}%，其中已标记误判/反推 {stats['flagged_fp']} 条（回传视频 {stats['fp_videos']} 段）。")
+            lines.append(f"【全厂质检概览】最近 {stats['total']} 次检测（PASS {stats['pass']} / NG {stats['ng']} / 未检完 {stats['incomplete']}），综合有效检测良率 {stats['yield_rate']}%，其中已标记误判/反推 {stats['flagged_fp']} 条（回传视频 {stats['fp_videos']} 段）。")
             if stats["by_model"]:
                 lines.append("\n【各料号良率表现】")
                 for m in stats["by_model"][:5]:
-                    lines.append(f"- {m['model_code']}：测 {m['total']} 块，良率 {m['yield_rate']}%（PASS {m['pass']} / NG {m['ng']}，反推 {m['fp']}）")
+                    lines.append(f"- {m['model_code']}：测 {m['total']} 次，良率 {m['yield_rate']}%（PASS {m['pass']} / NG {m['ng']} / 未检完 {m['incomplete']}，反推 {m['fp']}）")
         if any(k in q for k in ["原因", "缺陷", "top", "Top", "不良", "步骤", "问题", "简报", "总结"]):
             if stats["top_defects"]:
                 lines.append("\n【高频不良类型 Top】")
@@ -238,17 +257,17 @@ async def ask_quality_agent(req: AnalyticsAskReq):
         if any(k in q for k in ["工位", "station", "STATION", "产线", "对比"]):
             lines.append("\n【产线工位运行对比】")
             for s in stats["by_station"]:
-                lines.append(f"- {s['station_id']}：累计 {s['total']} 块，良率 {s['yield_rate']}%（PASS {s['pass']} / NG {s['ng']}）")
+                lines.append(f"- {s['station_id']}：累计 {s['total']} 次，良率 {s['yield_rate']}%（PASS {s['pass']} / NG {s['ng']} / 未检完 {s['incomplete']}）")
         if any(k in q for k in ["误报", "反推", "调优", "建议", "怎么改", "优化"]):
             lines.append("\n【工艺与算法优化建议】")
             if stats["top_defects"] and "颜色" in stats["top_defects"][0]["category"]:
-                lines.append("- 首要异常为「颜色 / 色偏」：若属单色白光面板，建议在「AI 调优」中开启单色免色检（disable_color_check=True）。")
+                lines.append("- 首要异常为「颜色 / 色偏」：建议先检查样板、曝光与白平衡，保留颜色检查。")
             if any("图形" in d["category"] or "缺灯" in d["category"] for d in stats["top_defects"]):
                 lines.append("- 存在图形/边缘缺亮异常：建议先核查建模源视频是否选对良品板，并在压测中核验 +12.5° 倾斜对齐度（ECC 应 ≥ 0.92）。")
             if stats["flagged_fp"] > 0:
                 lines.append(f"- 当前有 {stats['flagged_fp']} 条已反推误判记录，建议优先在「AI 调优」挂载反推视频跑回归并确认参数 Diff 后下发。")
         if not lines:
-            lines.append(f"当前全厂累计检测 {stats['total']} 块，直通良率 {stats['yield_rate']}%（PASS {stats['pass']} / NG {stats['ng']}）。")
+            lines.append(f"最近 {stats['total']} 次检测，有效检测良率 {stats['yield_rate']}%（PASS {stats['pass']} / NG {stats['ng']} / 未检完 {stats['incomplete']}）。")
             if stats["top_defects"]:
                 top = stats["top_defects"][0]
                 lines.append(f"最主要异常为「{top['category']}」（共 {top['count']} 次）；可继续追问各料号良率、高频报错步骤、工位对比或调优建议。")
@@ -288,6 +307,7 @@ def get_dashboard():
     published_cnt = cur.execute("SELECT COUNT(*) FROM packs WHERE status='published'").fetchone()[0]
     res_total = cur.execute("SELECT COUNT(*) FROM results").fetchone()[0]
     res_pass = cur.execute("SELECT COUNT(*) FROM results WHERE overall='PASS'").fetchone()[0]
+    res_ng = cur.execute("SELECT COUNT(*) FROM results WHERE overall='NG'").fetchone()[0]
     fp_cnt = cur.execute("SELECT COUNT(*) FROM results WHERE flagged_fp=1").fetchone()[0]
 
     stations = [dict(r) for r in cur.execute("SELECT * FROM stations").fetchall()]
@@ -302,7 +322,7 @@ def get_dashboard():
             except Exception:
                 pass
     conn.close()
-    yield_rate = round(res_pass * 100.0 / res_total, 1) if res_total > 0 else 100.0
+    yield_rate = round(res_pass * 100.0 / (res_pass + res_ng), 1) if res_pass + res_ng else 0.0
     return {
         "models_cnt": models_cnt,
         "packs_cnt": packs_cnt,
@@ -311,7 +331,8 @@ def get_dashboard():
         "total_stations": len(stations),
         "res_total": res_total,
         "res_pass": res_pass,
-        "res_ng": res_total - res_pass,
+        "res_ng": res_ng,
+        "res_incomplete": res_total - res_pass - res_ng,
         "yield_rate": yield_rate,
         "fp_cnt": fp_cnt,
     }
@@ -373,27 +394,40 @@ async def push_fp_video(
 ):
     """Receive a false-positive test video pushed back from an Edge station and link it to AI Tuning."""
     code = model_code.strip().upper()
-    safe_name = f"FP_{code}_{int(time.time())}_{os.path.basename(file.filename)}"
+    rid = int(result_id) if result_id.isdecimal() else None
+    with closing(db.get_conn()) as conn:
+        row = conn.execute(
+            """SELECT fp_video_id FROM results
+               WHERE id=? AND station_id=? AND sn=? AND model_code=? AND overall='NG'""",
+            (rid, station_id, sn, code),
+        ).fetchone()
+    if not row:
+        raise HTTPException(409, "未匹配原始 NG 记录，请核对工位、SN 和料号")
+    if row["fp_video_id"]:
+        return {"ok": True, "video_id": row["fp_video_id"], "model_code": code, "result_id": rid,
+                "auto_proposal_queued": False}
+    safe_name = f"FP_{uuid.uuid4().hex}_{os.path.basename(file.filename)}"
     dst = os.path.join(db.STORAGE_DIR, "videos", safe_name)
     with open(dst, "wb") as f:
         shutil.copyfileobj(file.file, f)
 
     note_txt = note.strip() or f"产线 {station_id} 误判反推 ({sn})"
-    conn = db.get_conn()
-    conn.execute(
-        "INSERT OR IGNORE INTO models (model_code, model_name, customer, description, created_at) VALUES (?,?,?,?,?)",
-        (code, code, "", "", db.now_str()),
-    )
-    cur = conn.execute(
-        "INSERT INTO videos (model_code, filename, filepath, video_type, notes, uploaded_at) VALUES (?,?,?,?,?,?)",
-        (code, file.filename, dst, "fp_sample", note_txt, db.now_str()),
-    )
-    vid_id = cur.lastrowid
-    rid = int(result_id) if str(result_id).isdigit() else None
-    if rid:
-        conn.execute("UPDATE results SET flagged_fp=1, fp_note=? WHERE id=?", (note_txt, rid))
-    conn.commit()
-    conn.close()
+    try:
+        with closing(db.get_conn()) as conn, conn:
+            cur = conn.execute(
+                "INSERT INTO videos (model_code, filename, filepath, video_type, notes, uploaded_at) VALUES (?,?,?,?,?,?)",
+                (code, file.filename, dst, "fp_sample", note_txt, db.now_str()),
+            )
+            vid_id = cur.lastrowid
+            linked = conn.execute(
+                "UPDATE results SET flagged_fp=1, fp_note=?, fp_video_id=? WHERE id=? AND fp_video_id IS NULL",
+                (note_txt, vid_id, rid),
+            )
+            if not linked.rowcount:
+                raise HTTPException(409, "该检测记录已经送审")
+    except Exception:
+        os.remove(dst)
+        raise
 
     # AI-Native Event-Driven Trigger: automatically run background diagnosis & 3-way guard regression proposal!
     import asyncio
@@ -415,7 +449,7 @@ async def upload_video(
     file: UploadFile = File(...),
 ):
     code = model_code.strip().upper()
-    safe_name = f"{code}_{int(time.time())}_{os.path.basename(file.filename)}"
+    safe_name = f"{code}_{time.time_ns()}_{os.path.basename(file.filename)}"
     dst = os.path.join(db.STORAGE_DIR, "videos", safe_name)
     with open(dst, "wb") as f:
         shutil.copyfileobj(file.file, f)
@@ -441,7 +475,7 @@ def import_desktop_video(req: DesktopImportReq):
     if not os.path.isfile(src):
         raise HTTPException(404, f"桌面找不到视频文件: {req.desktop_filename}")
     code = req.model_code.strip().upper()
-    safe_name = f"{code}_{int(time.time())}_{os.path.basename(req.desktop_filename)}"
+    safe_name = f"{code}_{time.time_ns()}_{os.path.basename(req.desktop_filename)}"
     dst = os.path.join(db.STORAGE_DIR, "videos", safe_name)
     shutil.copy2(src, dst)
 
@@ -482,7 +516,7 @@ def generate_pack(req: GeneratePackReq):
     except Exception as e:
         raise HTTPException(400, f"自动建模失败: {e}")
 
-    zip_name = f"PKG_{model_code}_{version}_{int(time.time())}.zip"
+    zip_name = f"PKG_{model_code}_{version}_{time.time_ns()}.zip"
     zip_path = os.path.join(db.STORAGE_DIR, "packs", zip_name)
     manifest = pm.build_algorithm_pack_zip(model_code, version, tmpl, zip_path, notes=req.notes)
 
@@ -492,6 +526,8 @@ def generate_pack(req: GeneratePackReq):
     import cv2
     cv2.imwrite(prev_path, tmpl["preview_bgr"])
 
+    if req.auto_publish:
+        _validate_release(zip_path, model_code)
     status = "published" if req.auto_publish else "draft"
     conn = db.get_conn()
     if req.auto_publish:
@@ -526,7 +562,7 @@ async def upload_antigravity_pack(
     auto_publish: bool = Form(True),
     file: UploadFile = File(...),
 ):
-    tmp_name = f"UPLOAD_{int(time.time())}_{os.path.basename(file.filename)}"
+    tmp_name = f"UPLOAD_{time.time_ns()}_{os.path.basename(file.filename)}"
     dst = os.path.join(db.STORAGE_DIR, "packs", tmp_name)
     with open(dst, "wb") as f:
         shutil.copyfileobj(file.file, f)
@@ -539,12 +575,22 @@ async def upload_antigravity_pack(
 
     manifest = loaded["manifest"]
     model_code = manifest["model_code"].strip().upper()
+    version = manifest.get("version")
+    if not version or manifest.get("step_count", len(loaded["steps"])) != len(loaded["steps"]):
+        os.remove(dst)
+        raise HTTPException(400, "算法包缺少版本或步骤数不一致")
+    if auto_publish:
+        try:
+            _validate_release(dst, model_code)
+        except HTTPException:
+            os.remove(dst)
+            raise
     conn = db.get_conn()
-    version = manifest.get("version") or _next_version(conn, model_code)
-    # Ensure unique version string if same version re-uploaded
-    dup = conn.execute("SELECT COUNT(*) FROM packs WHERE model_code=? AND version=?", (model_code, version)).fetchone()[0]
-    if dup > 0:
-        version = _next_version(conn, model_code)
+    conn.execute("BEGIN IMMEDIATE")
+    if conn.execute("SELECT 1 FROM packs WHERE model_code=? AND version=?", (model_code, version)).fetchone():
+        conn.close()
+        os.remove(dst)
+        raise HTTPException(409, "同一料号的版本已存在，请在算法包中指定新版本")
 
     prev_rel = ""
     if loaded["preview_bytes"]:
@@ -598,6 +644,11 @@ def publish_pack(pack_id: int):
     if not row:
         conn.close()
         raise HTTPException(404, "算法包不存在")
+    try:
+        _validate_release(row["zip_path"], row["model_code"])
+    except Exception:
+        conn.close()
+        raise
     conn.execute("UPDATE packs SET status='archived' WHERE model_code=? AND status='published'", (row["model_code"],))
     conn.execute("UPDATE packs SET status='published' WHERE id=?", (pack_id,))
     conn.commit()
@@ -620,7 +671,7 @@ def get_antigravity_prompt(model_code: str):
     code = model_code.strip().upper()
     conn = db.get_conn()
     vids = [dict(r) for r in conn.execute("SELECT * FROM videos WHERE model_code=? ORDER BY id DESC", (code,)).fetchall()]
-    fps = [dict(r) for r in conn.execute("SELECT * FROM results WHERE model_code=? AND flagged_fp=1 ORDER BY id DESC LIMIT 5", (code,)).fetchall()]
+    fps = [dict(r) for r in conn.execute("SELECT * FROM results WHERE model_code=? AND flagged_fp=1 ORDER BY created_at DESC, id DESC LIMIT 5", (code,)).fetchall()]
     conn.close()
     vid_lines = "\n".join([f"  - [{v['video_type']}] {v['filepath']} ({v['notes']})" for v in vids]) or "  - (请先上传该料号样板视频)"
     fp_lines = "\n".join([f"  - SN={f['sn']} 版本={f['pack_version']} 原因={f['defects_json']} 备注={f['fp_note']}" for f in fps]) or "  - 暂无误报反馈"
@@ -679,9 +730,19 @@ def station_heartbeat(req: HeartbeatReq, request: Request):
 
     target_pack = None
     if target_pack_id:
-        row = conn.execute("SELECT id, model_code, version, step_count, notes FROM packs WHERE id=?", (target_pack_id,)).fetchone()
+        row = conn.execute("""SELECT id, model_code, version, step_count, notes, zip_path
+                              FROM packs WHERE id=? AND status IN ('published','archived')""",
+                           (target_pack_id,)).fetchone()
         if row:
             target_pack = dict(row)
+            pack_path = target_pack.pop("zip_path")
+            if req.loaded_pack_id != target_pack_id:
+                try:
+                    checksum, _ = release_gate.require_pack(pack_path, row["model_code"], allow_retest=False)
+                    target_pack["sha256"] = checksum
+                except (OSError, ValueError) as exc:
+                    conn.close()
+                    return {"ok": True, "target_pack": None, "blocked": str(exc)}
     conn.close()
     return {"ok": True, "target_pack": target_pack}
 
@@ -693,6 +754,14 @@ def assign_station_pack(station_id: str, req: AssignStationReq):
     if not p:
         conn.close()
         raise HTTPException(404, "算法包不存在")
+    if p["status"] != "published":
+        conn.close()
+        raise HTTPException(409,"仅可下发通过校验的现行版本")
+    try:
+        _validate_release(p["zip_path"], p["model_code"])
+    except Exception:
+        conn.close()
+        raise
     st = conn.execute("SELECT * FROM stations WHERE station_id=?", (station_id,)).fetchone()
     if not st:
         conn.execute(
@@ -741,7 +810,7 @@ def list_results(limit: int = 80, overall: str = "", model_code: str = "", q: st
     conn = db.get_conn()
     sql = "SELECT * FROM results WHERE 1=1"
     args = []
-    if overall in ("PASS", "NG"):
+    if overall in ("PASS", "NG", "INCOMPLETE"):
         sql += " AND overall=?"
         args.append(overall)
     if model_code:
@@ -751,7 +820,7 @@ def list_results(limit: int = 80, overall: str = "", model_code: str = "", q: st
         sql += " AND (sn LIKE ? OR model_code LIKE ? OR defects_json LIKE ?)"
         like = f"%{q}%"
         args.extend([like, like, like])
-    sql += " ORDER BY id DESC LIMIT ?"
+    sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
     args.append(limit)
     rows = [dict(r) for r in conn.execute(sql, args).fetchall()]
     conn.close()
@@ -767,25 +836,49 @@ def list_results(limit: int = 80, overall: str = "", model_code: str = "", q: st
 
 @app.post("/api/results/report")
 def report_result(req: ReportResultReq):
-    ts = int(time.time() * 1000)
+    if req.overall not in ("PASS", "NG", "INCOMPLETE"):
+        raise HTTPException(422, "无效的判定状态")
+    with closing(db.get_conn()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if req.inspection_id:
+            row = conn.execute("SELECT id, station_id, sn FROM results WHERE inspection_id=?", (req.inspection_id,)).fetchone()
+            if row:
+                if (row["station_id"], row["sn"]) != (req.station_id, req.sn):
+                    raise HTTPException(409, "检测记录 ID 冲突")
+                return {"ok": True, "result_id": row["id"]}
+        pack = conn.execute("SELECT step_count, status FROM packs WHERE model_code=? AND version=? ORDER BY id DESC LIMIT 1",
+                            (req.model_code, req.pack_version)).fetchone()
+        expected = (pack and pack["step_count"]) or req.required_steps
+        if req.overall == "PASS" and (
+            not pack or pack["status"] not in ("published", "archived") or not pack["step_count"]
+            or expected <= 0 or req.checked_steps != expected or req.ecc <= 0
+            or req.required_steps not in (None, expected) or req.ng_count or req.defects
+        ):
+            raise HTTPException(422, "无法确认检测完整性，拒绝记录为 PASS")
+        return _save_result(conn, req, expected)
+
+
+def _save_result(conn, req, expected):
+    ts = uuid.uuid4().hex
     img_rel = ""
     if req.overview_jpg_b64:
-        img_rel = f"results/RES_{req.station_id}_{ts}.jpg"
+        img_rel = f"results/RES_{ts}.jpg"
         with open(os.path.join(db.STORAGE_DIR, img_rel), "wb") as f:
             f.write(base64.b64decode(req.overview_jpg_b64))
 
     saved_cards = []
     for idx, card in enumerate(req.ng_cards_b64[:6]):
-        c_rel = f"results/NG_{req.station_id}_{ts}_{idx}.jpg"
+        c_rel = f"results/NG_{ts}_{idx}.jpg"
         with open(os.path.join(db.STORAGE_DIR, c_rel), "wb") as f:
             f.write(base64.b64decode(card["jpg_b64"]))
         saved_cards.append({"step": card["step"], "reason": card["reason"], "image_rel": c_rel})
 
-    conn = db.get_conn()
     cur = conn.execute(
-        """INSERT INTO results (station_id, sn, model_code, pack_version, overall, ng_count, checked_steps, defects_json, ecc, angle_deg, total_ms, image_rel, ng_cards_json, created_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        """INSERT INTO results (inspection_id, required_steps, station_id, sn, model_code, pack_version, overall, ng_count, checked_steps, defects_json, ecc, angle_deg, total_ms, image_rel, ng_cards_json, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
+            req.inspection_id or None,
+            expected,
             req.station_id,
             req.sn,
             req.model_code,
@@ -799,21 +892,20 @@ def report_result(req: ReportResultReq):
             req.total_ms,
             img_rel,
             json.dumps(saved_cards, ensure_ascii=False),
-            db.now_str(),
+            req.captured_at.astimezone().strftime("%Y-%m-%d %H:%M:%S") if req.captured_at else db.now_str(),
         ),
     )
     rid = cur.lastrowid
-    conn.commit()
-    conn.close()
     return {"ok": True, "result_id": rid}
 
 
 @app.post("/api/results/{result_id}/flag_fp")
 def flag_false_positive(result_id: int, req: FlagFpReq):
-    conn = db.get_conn()
-    conn.execute("UPDATE results SET flagged_fp=1, fp_note=? WHERE id=?", (req.note, result_id))
-    conn.commit()
-    conn.close()
+    with closing(db.get_conn()) as conn, conn:
+        cur = conn.execute("UPDATE results SET flagged_fp=1, fp_note=? WHERE id=? AND overall='NG'",
+                           (req.note, result_id))
+        if not cur.rowcount:
+            raise HTTPException(409, "仅可对已有的 NG 记录申请复核")
     return {"ok": True}
 
 
@@ -848,16 +940,16 @@ def ai_optimize_pack(req: AiOptimizeReq):
     fb = (req.feedback or "").strip()
 
     # Smart intent parsing from Chinese feedback + quick checkboxes (in production, calls internal Qwen/DeepSeek API)
-    turn_off_color = req.disable_color or any(k in fb for k in ["单色", "白光", "颜色", "色相", "偏色"])
+    review_color = req.disable_color or any(k in fb for k in ["单色", "白光", "颜色", "色相", "偏色"])
     relax_edge = req.relax_edge or any(k in fb for k in ["容差", "偏移", "透视", "边缘", "细线", "漏步", "放宽"])
     boost_glare = req.anti_glare or any(k in fb for k in ["反光", "贴膜", "亮区", "串亮", "漏光"])
 
     changes = []
     override_lines = []
-    if turn_off_color:
-        override_lines.append('    params["disable_color_check"] = True')
-        override_lines.append('    params["hue_diff_thresh"] = 180.0')
-        changes.append("关闭单色板色相误报检测")
+    if review_color:
+        hue = min(40, int(loaded["params"].get("hue_diff_thresh", 24)) + 4)
+        override_lines.append(f'    params["hue_diff_thresh"] = {hue}')
+        changes.append(f"保留色检，调整色相容差到 {hue}°")
     if relax_edge:
         new_dil = min(13, int(loaded["params"].get("edge_dilate_px", 7)) + 3)
         new_mpx = min(60, int(loaded["params"].get("miss_px_thresh", 22)) + 15)
@@ -888,7 +980,6 @@ def ai_optimize_pack(req: AiOptimizeReq):
         + "\n".join(override_lines) + "\n"
         '    return params\n\n'
         'def post_filter_defects(defects: list, context: dict) -> list:\n'
-        + ('    defects = [d for d in defects if "颜色错误" not in d.get("reason", "")]\n' if turn_off_color else '')
         + '    return defects\n'
     )
 
@@ -908,11 +999,10 @@ def ai_optimize_pack(req: AiOptimizeReq):
         "preview_bgr": preview_bgr,
     }
     notes_str = f"AI一键优化: {' + '.join(changes)}"
-    zip_name = f"PKG_{code}_{version}_{int(time.time())}.zip"
+    zip_name = f"PKG_{code}_{version}_{time.time_ns()}.zip"
     zip_path = os.path.join(db.STORAGE_DIR, "packs", zip_name)
     manifest = pm.build_algorithm_pack_zip(code, version, tmpl_data, zip_path, custom_plugin_code=plugin_code, notes=notes_str)
-    # Sandbox self-test before publishing
-    pm.load_algorithm_pack_zip(zip_path)
+    _validate_release(zip_path, code)
 
     conn = db.get_conn()
     conn.execute("UPDATE packs SET status='archived' WHERE model_code=? AND status='published'", (code,))
@@ -1042,7 +1132,7 @@ SCENARIO_META = {
     "brightness": ("环境光波动 (-14% 暗光)", "PASS"),
     "dead_led": ("死灯/漏步注入", "NG"),
     "extra_led": ("IC 串亮/漏光注入", "NG"),
-    "color_shift": ("色偏/混料注入 (+65°)", "AUTO_COLOR"),
+    "color_shift": ("色偏/混料注入 (+65°)", "NG"),
     "swap_order": ("灯序错乱注入", "NG"),
 }
 
@@ -1151,6 +1241,9 @@ def confirm_pack_steps(pack_id: int, req: ConfirmStepsReq):
         conn.close()
         raise HTTPException(404, "算法包不存在")
 
+    if req.excluded_steps and pack["status"] != "draft":
+        conn.close()
+        raise HTTPException(409,"已发布版本不可原位修改，请创建草稿")
     excl = set(int(x) for x in req.excluded_steps)
     loaded = pm.load_algorithm_pack_zip(pack["zip_path"])
     if not excl:
@@ -1212,7 +1305,7 @@ def verify_pack_scenario(pack_id: int, req: VerifyScenarioReq):
     sc = (req.scenario or "tilt").strip()
     if sc not in SCENARIO_META:
         raise HTTPException(400, f"未知测试场景: {sc}")
-    label, exp_raw = SCENARIO_META[sc]
+    label, expected = SCENARIO_META[sc]
 
     conn = db.get_conn()
     pack = conn.execute("SELECT * FROM packs WHERE id=?", (pack_id,)).fetchone()
@@ -1228,7 +1321,6 @@ def verify_pack_scenario(pack_id: int, req: VerifyScenarioReq):
         raise HTTPException(404, "找不到该料号的样板视频")
 
     loaded = pm.load_algorithm_pack_zip(pack["zip_path"])
-    expected = ("PASS" if loaded["params"].get("disable_color_check") else "NG") if exp_raw == "AUTO_COLOR" else exp_raw
 
     frames, fps = ve.load_video_frames(vid["filepath"], target_w=int(loaded["params"].get("target_w", 560)))
     res = pm.run_pack_inspection(
@@ -1284,7 +1376,7 @@ async def ws_preview_pack_detect(ws: WebSocket):
         sc = (cfg.get("scenario") or "normal").strip()
         speed = float(cfg.get("speed") or 2.2)
 
-        label, exp_raw = SCENARIO_META.get(sc, ("标准良品直通", "PASS"))
+        label, expected = SCENARIO_META.get(sc, ("标准良品直通", "PASS"))
 
         conn = db.get_conn()
         pack = conn.execute("SELECT * FROM packs WHERE id=?", (pack_id,)).fetchone()
@@ -1302,7 +1394,6 @@ async def ws_preview_pack_detect(ws: WebSocket):
             return
 
         loaded = pm.load_algorithm_pack_zip(pack["zip_path"])
-        expected = ("PASS" if loaded["params"].get("disable_color_check") else "NG") if exp_raw == "AUTO_COLOR" else exp_raw
         tw = int(loaded["params"].get("target_w", 560))
         stop_req = False
 
@@ -1440,11 +1531,7 @@ async def ws_preview_pack_detect(ws: WebSocket):
 
         await ws.send_json({"type": "status", "msg": "正在汇总判定结果..."})
         final_res = await asyncio.to_thread(session.finalize)
-        plugin_ns = loaded.get("plugin_ns", {})
-        if "post_filter_defects" in plugin_ns:
-            final_res["defects"] = plugin_ns["post_filter_defects"](final_res["defects"], {"manifest": loaded["manifest"]})
-            final_res["ng_count"] = len(final_res["defects"])
-            final_res["overall"] = "PASS" if final_res["ng_count"] == 0 else "NG"
+        pm.apply_defect_hook(loaded, final_res)
 
         ts = int(time.time() * 1000)
         ov_rel = f"results/VERIFY_{pack['model_code']}_{sc}_{ts}.jpg"
@@ -1541,7 +1628,7 @@ async def ws_build_model(ws: WebSocket):
             if not os.path.isfile(src_path):
                 await ws.send_json({"type": "error", "msg": f"桌面找不到视频: {desk_fn}"})
                 return
-            safe_name = f"{code}_{int(time.time())}_{desk_fn}"
+            safe_name = f"{code}_{time.time_ns()}_{desk_fn}"
             dst = os.path.join(db.STORAGE_DIR, "videos", safe_name)
             await asyncio.to_thread(shutil.copy2, src_path, dst)
             conn = db.get_conn()
@@ -1605,12 +1692,13 @@ async def ws_build_model(ws: WebSocket):
 
         # Stage 4: Package zip & store
         await ws.send_json({"type": "step", "idx": 4, "pct": 94, "title": "封装标准 .zip 算法包", "detail": f"写入 {code} {version} 模板与参数..."})
-        zip_name = f"PKG_{code}_{version}_{int(time.time())}.zip"
+        zip_name = f"PKG_{code}_{version}_{time.time_ns()}.zip"
         zip_path = os.path.join(db.STORAGE_DIR, "packs", zip_name)
         manifest = await asyncio.to_thread(
             pm.build_algorithm_pack_zip, code, version, tmpl, zip_path, notes=notes or "自动建模"
         )
 
+        await asyncio.to_thread(_validate_release, zip_path, code)
         conn = db.get_conn()
         conn.execute("UPDATE packs SET status='archived' WHERE model_code=? AND status='published'", (code,))
         cur = conn.execute(
@@ -1814,7 +1902,7 @@ class RetestProposalReq(BaseModel):
 
 
 class ApproveProposalReq(BaseModel):
-    push_station_id: str = "STATION-01"
+    push_station_id: str = "NONE"
     save_memory: bool = True
 
 
@@ -1857,9 +1945,11 @@ def api_approve_proposal(proposal_id: int, req: ApproveProposalReq):
 @app.post("/api/proposals/{proposal_id}/dismiss")
 def api_dismiss_proposal(proposal_id: int):
     conn = db.get_conn()
-    conn.execute("UPDATE ai_proposals SET status='dismissed', updated_at=? WHERE id=?", (db.now_str(), proposal_id))
+    updated = conn.execute("UPDATE ai_proposals SET status='dismissed', updated_at=? WHERE id=? AND status='pending'", (db.now_str(), proposal_id))
     conn.commit()
     conn.close()
+    if not updated.rowcount:
+        raise HTTPException(409, "提案已处理或不存在")
     return {"ok": True}
 
 

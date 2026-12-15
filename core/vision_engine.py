@@ -537,7 +537,9 @@ def inspect_frames_with_template(frames, fps, template_data, simulate_tilt=False
     miss_ratio_th = float(params.get("miss_ratio_thresh", 0.22))
     extra_px_th = int(params.get("extra_px_thresh", 30))
 
+    checked = 0
     if len(test_steps) == len(tmpl_steps):
+        checked = len(test_steps)
         # 1-to-1 exact sequence inspection
         for i in range(len(tmpl_steps)):
             t_st, s_st = tmpl_steps[i], test_steps[i]
@@ -568,7 +570,11 @@ def inspect_frames_with_template(frames, fps, template_data, simulate_tilt=False
                     status, reason = "NG", " + ".join(issues)
 
             if status == "NG":
-                deficits.append({"step": i + 1, "reason": reason})
+                kinds = ["swap_order"] if matched_other else [
+                    kind for kind, found in (("dead_led", is_miss), ("extra_led", is_extra),
+                                             ("color_shift", cmp["color_ng"])) if found
+                ]
+                deficits.append({"step": i + 1, "reason": reason, "kinds": kinds})
                 if len(ng_cards) < 6:
                     ng_cards.append({
                         "step": i + 1,
@@ -579,23 +585,27 @@ def inspect_frames_with_template(frames, fps, template_data, simulate_tilt=False
         # Monotonic RGB-aware alignment (handles real missing dead steps like Board C!)
         c_ptr = 0
         for i, t_st in enumerate(tmpl_steps):
-            # Ignore optional trailing extra full-on step if test ended right after main cycle
-            if i == len(tmpl_steps) - 1 and c_ptr >= len(test_steps) and t_st["area"] > tmpl_vfull.shape[0] * tmpl_vfull.shape[1] * 0.05:
-                continue
+            if c_ptr >= len(test_steps):
+                break
             best_j, best_iou = -1, 0.0
             for j in range(c_ptr, min(len(test_steps), c_ptr + 4)):
                 cmp_cand = compare_single_step(t_st, test_steps[j], params)
                 if cmp_cand["soft_iou"] > best_iou and not cmp_cand["color_ng"]:
                     best_iou, best_j = cmp_cand["soft_iou"], j
             if best_j != -1 and best_iou >= 0.35:
+                if best_j > c_ptr:
+                    deficits.append({"step": i+1, "reason": "灯序异常：检测到额外步骤"})
+                checked += 1
                 s_st = test_steps[best_j]
                 c_ptr = best_j + 1
                 cmp = compare_single_step(t_st, s_st, params)
                 # Check genuine missing chunk on multi-icon frames (like full-on / checkerboard)
                 is_miss = (cmp["miss_px"] >= max(35, miss_px_th) and (cmp["miss_ratio"] > miss_ratio_th or i < 3))
+                if cmp["extra_px"] >= extra_px_th:
+                    deficits.append({"step": i+1, "reason": "串亮/漏光", "kinds": ["extra_led"]})
                 if is_miss:
                     reason = f"缺灯/不亮(缺{cmp['miss_px']}px)"
-                    deficits.append({"step": i + 1, "reason": reason})
+                    deficits.append({"step": i + 1, "reason": reason, "kinds": ["dead_led"]})
                     if len(ng_cards) < 6:
                         ng_cards.append({
                             "step": i + 1,
@@ -604,7 +614,7 @@ def inspect_frames_with_template(frames, fps, template_data, simulate_tilt=False
                         })
             else:
                 reason = f"死灯/漏步! Step{i+1}全程未亮"
-                deficits.append({"step": i + 1, "reason": reason})
+                deficits.append({"step": i + 1, "reason": reason, "kinds": ["dead_led"]})
                 if len(ng_cards) < 6:
                     ng_cards.append({
                         "step": i + 1,
@@ -613,7 +623,12 @@ def inspect_frames_with_template(frames, fps, template_data, simulate_tilt=False
                     })
 
     total_ms = round((time.time() - t0) * 1000, 1)
-    overall = "PASS" if len(deficits) == 0 else "NG"
+    if len(test_steps) != len(tmpl_steps) and c_ptr < len(test_steps):
+        deficits.append({"step": c_ptr+1, "reason": "灯序异常：存在未匹配步骤"})
+    if cc <= 0:
+        checked, deficits, ng_cards = 0, [], []
+    complete = bool(tmpl_steps) and checked == len(tmpl_steps)
+    overall = "NG" if deficits else ("PASS" if complete else "INCOMPLETE")
 
     # Build overview image (either first NG card or PASS aligned virtual full-on)
     if ng_cards:
@@ -622,9 +637,9 @@ def inspect_frames_with_template(frames, fps, template_data, simulate_tilt=False
         overview_bgr = np.clip(aligned_vf.astype(np.float32) * 1.45, 0, 255).astype(np.uint8)
         overview_bgr = draw_cn_text(
             overview_bgr,
-            f"全部 {len(tmpl_steps)} 步检测 PASS | 摆正={rec_ang:+.2f}° | {total_ms:.0f}ms",
+            f"{overall} {checked}/{len(tmpl_steps)} 步 | 摆正={rec_ang:+.2f}° | {total_ms:.0f}ms",
             (10, 10),
-            (80, 255, 120),
+            (80, 255, 120) if overall == "PASS" else (255, 165, 60),
             16,
             (15, 30, 15),
         )
@@ -632,7 +647,7 @@ def inspect_frames_with_template(frames, fps, template_data, simulate_tilt=False
     return {
         "overall": overall,
         "ng_count": len(deficits),
-        "checked_steps": len(tmpl_steps),
+        "checked_steps": checked, "required_steps": len(tmpl_steps),
         "test_steps_found": len(test_steps),
         "ecc": round(cc, 4),
         "angle_deg": round(rec_ang, 2),

@@ -266,6 +266,91 @@
   }
   .lb-bg.open { display: flex; }
   .lb-bg img { max-width: 92vw; max-height: 80vh; border-radius: 8px; border: 1px solid var(--border-strong); background: #000; }
+  :root { --muted:#8999b2; --text-2:#b0bed2; --hold:#ffc15a; --green:#46dfae; --red:#ff818a }
+  [hidden],.ng-strip:empty {display:none!important}
+  .st-pane {gap:10px; background:#101724; padding:16px; border-radius:14px}
+  .st-head {border:0;padding:0 0 3px}
+  .st-name {font-size:16px; letter-spacing:.5px}
+  .st-pill {padding:4px 9px; border-radius:6px; font-family:ui-monospace,monospace}
+  .verdict-banner {padding:14px 16px; min-height:87px; border-left-width:3px; flex-wrap:nowrap}
+  .vb-hold,.tag-hold {color:var(--hold);background:#372916;border-color:#96662b}
+  .vb-big {font-size:clamp(21px,1.9vw,31px)}
+  .vb-sub {margin-top:6px;font-size:12px;overflow-wrap:anywhere}
+  .vb-m .mv {font-size:17px}
+  .vp-canvas {height:clamp(180px, calc(100vh - 486px), 390px); position:relative; background:radial-gradient(ellipse at center,#101d30,#050a12)}
+  .vp-canvas img {object-fit:contain; width:100%;height:100%}
+  .vp-empty {display:grid;place-items:center;gap:12px;position:absolute;inset:0;align-content:center}
+  .vp-empty img {width:90%;max-height:calc(100% - 40px);position:absolute;top:10px;opacity:.76;filter:saturate(.75)}
+  .vp-empty span {position:absolute;bottom:10px;font-size:11px;letter-spacing:1px;color:#abbbd3}
+  .prog-track {height:5px}
+  .op-bar {background:none;border:0;padding:0;gap:10px}
+  .op-bar .op-row>* {min-height:34px}
+  .scan input {height:44px;font-size:15px}
+  .scan button {height:44px;min-width:100px}
+  .scan .btn-go {width:auto;padding:0 20px;flex:0 1 auto}
+  .source-actions {display:flex;align-items:center;gap:8px;color:var(--muted);flex-wrap:wrap}
+  .source-actions>span:first-child {flex:1;font-size:12px;overflow-wrap:anywhere}
+  .source-actions button {color:var(--text-2)}
+  .notice {display:flex; align-items:center; gap:8px; font-size:12px; flex-wrap:wrap; color:var(--text-2)}
+  .notice strong {flex:1;overflow-wrap:anywhere;font-weight:500}
+  .notice button {min-height:33px}
+  .fp-bar {order:0}
+  .op-bar {order:1}
+  .ng-strip,.log-fold {order:2}
+  .vp-canvas:has(~ .notice:not([hidden])) {height:clamp(166px,calc(100vh - 584px),380px)}
+  .steps-wrap { display:flex; flex-direction:column; gap:5px }
+  .st-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(36px,1fr)); gap:4px; max-height:96px; overflow:auto }
+  .st-cell { height:28px; padding:0; border-radius:5px; border:1px dashed var(--border-strong); background:transparent; color:var(--muted); font:600 11px/1 system-ui; opacity:1 }
+  .st-cell.st-ok { border:1px solid #236257; background:#11302e; color:var(--green) }
+  .st-cell.st-ng { border:1px solid var(--red); background:#54212c; color:#ffb6bc; cursor:pointer }
+  .st-cell.st-ng:hover,.st-cell.st-ng:focus-visible { background:var(--red); color:#13151b; outline-offset:-2px }
+  .st-note { font-size:12px; color:var(--text-2) }
+  .st-note:empty {display:none}
+  .op-row select {min-width:0}
+  .kpi-strip {grid-template-columns:repeat(5,1fr)}
+  .kpi-strip .kpi {min-width:0}
+  button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible {outline:2px solid #7bb4ff;outline-offset:3px}
+  @media(max-width:1050px) {
+    .vb-metrics {gap:10px}
+    .vb-m .mv {font-size:14px}
+    .vp-legend {gap:6px}
+    .st-pane {padding:12px}
+    .sub-bar>span {display:none}
+  }
+  @media(max-width:780px) {
+    main {padding:12px}
+    header {height:auto;min-height:54px;flex-wrap:wrap;padding:10px 12px;gap:8px}
+    .h-left {flex-wrap:wrap;gap:9px}
+    .h-right {position:absolute;right:12px;top:12px}
+    .top-tabs {width:100%}
+    .top-tab {flex:1;justify-content:center;padding:7px 5px}
+    .vp-canvas,.stations-grid.single .vp-canvas {height:clamp(160px,52vw,320px)}
+    .kpi-strip {grid-template-columns:repeat(3,1fr);gap:6px}
+    .st-head {gap:5px}
+    .st-head>span {font-size:11px!important}
+    .scan .btn-go {padding:0 12px}
+    .verdict-banner {padding:12px 10px;gap:6px}
+    .vb-big {font-size:20px}
+    .vp-legend {font-size:10px}
+    .cam-grid,.cam-grid>* {min-width:0}
+    .cam-grid {grid-template-columns:minmax(0,1fr)}
+    .seg {max-width:100%;flex-wrap:wrap}
+    #view-records table, #tb-local-rec {display:block;width:100%;min-width:0}
+    #view-records thead {display:none}
+    #tb-local-rec tr {display:grid;grid-template-columns:1fr auto;align-items:center;gap:7px;padding:12px 0;border-top:1px solid var(--border)}
+    #tb-local-rec td {display:block;border:0;padding:0;overflow-wrap:anywhere;white-space:normal}
+    #tb-local-rec td:nth-child(even) {text-align:right}
+    #tb-local-rec td:nth-child(3) {grid-area:1/1;font-size:14px}
+    #tb-local-rec td:nth-child(5) {grid-area:1/2;justify-self:end}
+    #tb-local-rec td:nth-child(6) {grid-column:1/-1;text-align:left}
+    #tb-local-rec td:nth-child(4) {grid-area:3/2}
+    #tb-local-rec td:nth-child(7) {grid-area:3/1;color:var(--text-2)}
+    #tb-local-rec td:nth-child(8) {grid-column:1/-1}
+    .sub-bar #rec-sn,.sub-bar #rec-flt-st {flex:1 1 120px;min-width:0}
+  }
+  @media(prefers-reduced-motion:reduce) {
+    *,*:before,*:after {transition:none!important;animation:none!important}
+  }
 </style>
 </head>
 <body>
@@ -284,7 +369,7 @@
   </div>
   <div class="h-right">
     <span class="status-item" id="hub-pill"><span class="dot dot-off"></span>连接中</span>
-    <a class="btn btn-link" href="http://localhost:8088" target="_blank">中枢平台 ↗</a>
+    <a class="btn btn-link" id="hub-home" href="http://localhost:8088" target="_blank">中枢平台 ↗</a>
   </div>
 </header>
 
@@ -294,10 +379,10 @@
     <div class="sub-bar">
       <div class="seg" id="layout-seg">
         <button class="active" data-layout="dual" onclick="setLayout('dual')">双工位</button>
-        <button data-layout="STATION-01" onclick="setLayout('STATION-01')">STATION-01</button>
-        <button data-layout="STATION-02" onclick="setLayout('STATION-02')">STATION-02</button>
+        <button data-layout="STATION-01" onclick="setLayout('STATION-01')">工位 01</button>
+        <button data-layout="STATION-02" onclick="setLayout('STATION-02')">工位 02</button>
       </div>
-      <span style="font-size:12px;color:var(--muted);">作业检测主屏 · 相机参数与样板采集请切至顶部「相机与采集」</span>
+      <span style="font-size:12px;color:var(--muted);">扫码回车开始检测　·　点击画面放大查看证据</span>
     </div>
     <div class="stations-grid" id="stations-grid"></div>
   </section>
@@ -322,10 +407,11 @@
   <!-- TAB 3: LOCAL SHIFT RECORDS -->
   <section id="view-records" class="tab-view">
     <div class="kpi-strip">
-      <div class="kpi"><div class="kl">本机检测总数</div><div class="kv" id="rk-total">0</div></div>
+      <div class="kpi"><div class="kl">最近检测次数</div><div class="kv" id="rk-total">0</div></div>
       <div class="kpi"><div class="kl">PASS</div><div class="kv" id="rk-pass" style="color:var(--green)">0</div></div>
       <div class="kpi"><div class="kl">NG</div><div class="kv" id="rk-ng" style="color:var(--red)">0</div></div>
-      <div class="kpi"><div class="kl">直通良率</div><div class="kv" id="rk-yield">-</div></div>
+      <div class="kpi"><div class="kl">未检完</div><div class="kv" id="rk-hold" style="color:var(--hold)">0</div></div>
+      <div class="kpi"><div class="kl">有效良率</div><div class="kv" id="rk-yield">-</div></div>
     </div>
     <div class="card">
       <div class="sub-bar" style="margin-bottom:12px;">
@@ -334,14 +420,16 @@
             <button class="active" onclick="setRecFilter('', this)">全部</button>
             <button onclick="setRecFilter('NG', this)">NG</button>
             <button onclick="setRecFilter('PASS', this)">PASS</button>
+            <button onclick="setRecFilter('INCOMPLETE', this)">未检完</button>
           </div>
+          <input id="rec-sn" type="search" placeholder="搜索最近 100 次的 SN" oninput="loadLocalRecords()" />
           <select id="rec-flt-st" style="width:140px;" onchange="loadLocalRecords()">
             <option value="">全部工位</option>
             <option value="STATION-01">STATION-01</option>
             <option value="STATION-02">STATION-02</option>
           </select>
         </div>
-        <a class="btn" href="http://localhost:8088/?view=analytics" target="_blank">中枢 AI 质量分析 ↗</a>
+        <a class="btn" id="hub-analysis" href="http://localhost:8088/?view=analytics" target="_blank">中枢 AI 质量分析 ↗</a>
       </div>
       <div class="table-wrap">
         <table>
@@ -416,26 +504,26 @@ function buildDetectDOM() {
     <section class="st-pane" id="pane-${sid}">
       <div class="st-head">
         <div style="display:flex;align-items:center;gap:8px;">
-          <span class="st-name">${sid}</span>
+          <span class="st-name">工位 ${sid.slice(-2)}</span>
           <span class="st-pill" id="pack-${sid}">算法同步中</span>
         </div>
         <span style="font-size:12px;color:var(--text-2);" id="shift-${sid}">本班次 0 · 良率 -</span>
       </div>
 
-      <div class="verdict-banner" id="v-banner-${sid}">
+      <div class="verdict-banner" role="status" id="v-banner-${sid}">
         <div>
-          <div class="vb-big" id="v-big-${sid}" style="color:var(--muted)">READY</div>
-          <div class="vb-sub" id="v-sub-${sid}">就绪</div>
+          <div class="vb-big" id="v-big-${sid}" style="color:#b5caff">等待就绪</div>
+          <div class="vb-sub" id="v-sub-${sid}">正在同步工位信息</div>
         </div>
         <div class="vb-metrics">
-          <div class="vb-m"><div class="ml">步进</div><div class="mv" id="m-step-${sid}">0 / 0</div></div>
+          <div class="vb-m"><div class="ml">已检步骤</div><div class="mv" id="m-step-${sid}">0 / 0</div></div>
           <div class="vb-m"><div class="ml">摆正</div><div class="mv" id="m-ang-${sid}">-</div></div>
           <div class="vb-m"><div class="ml">NG</div><div class="mv" id="m-ng-${sid}">0</div></div>
         </div>
       </div>
 
       <div class="vp-head">
-        <span>实时画面</span>
+        <span id="scene-${sid}">参考样板</span>
         <div class="vp-legend">
           <span><i class="lg-dot" style="background:#22c55e;"></i>正常</span>
           <span><i class="lg-dot" style="background:#ef4444;"></i>死灯/错序</span>
@@ -446,12 +534,20 @@ function buildDetectDOM() {
       <div class="vp-canvas">
         <video id="raw-cam-${sid}" autoplay muted playsinline style="display:none;"></video>
         <img id="live-img-${sid}" style="display:none;cursor:zoom-in;" onclick="openEdgeLightbox('${sid} 检测画面', this.src)" />
-        <div class="vp-empty" id="vp-empty-${sid}">等待触发检测</div>
+        <div class="vp-empty" id="vp-empty-${sid}"><img hidden alt="参考样板" id="ref-${sid}"><span id="hint-${sid}">等待算法包</span></div>
       </div>
       <div class="prog-track"><div class="prog-bar" id="prog-${sid}"></div></div>
+      <div id="steps-${sid}"></div>
 
-      <!-- CLEAN 2-ROW OPERATOR FOOTER (zero camera config clutter!) -->
+      <div class="notice" id="notice-${sid}" hidden>
+        <strong id="action-${sid}"></strong>
+        <button class="btn" id="again-${sid}" onclick="retest('${sid}')">同 SN 复测</button>
+      </div>
       <div class="op-bar">
+        <div class="op-row scan">
+          <input id="sn-${sid}" aria-label="${sid} 产品 SN" placeholder="扫码或输入 SN · 留空自动编号" autocomplete="off" onkeydown="if(event.key==='Enter'&&!event.isComposing&&!event.repeat)startRun('${sid}',true)">
+          <button class="btn btn-primary btn-go" id="btn-run-${sid}" disabled onclick="toggleRun('${sid}')">开始检测</button>
+        </div>
         <div class="op-row">
           <select id="src-sel-${sid}" style="max-width:130px;" onchange="onSrcChange('${sid}', this.value)">
             <option value="desktop" selected>桌面样本</option>
@@ -463,21 +559,23 @@ function buildDetectDOM() {
           <input type="file" id="up-vid-${sid}" accept=".mp4,.avi,.mov" style="display:none;flex:2;" />
           <span id="hik-badge-${sid}" style="display:none;font-size:11.5px;color:var(--text-2);flex:2;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">已绑定相机流</span>
         </div>
-        <div class="op-row">
-          <input id="sn-${sid}" placeholder="产品 SN（留空自动生成）" />
+        <div class="source-actions">
+          <span id="origin-${sid}">回放检测 · 计入统计</span>
+          <button class="btn btn-xs" onclick="const p=document.getElementById('opts-${sid}');p.hidden=!p.hidden;this.setAttribute('aria-expanded',!p.hidden)" aria-expanded="false">模拟设置</button>
+        </div>
+        <div class="op-row" id="opts-${sid}" hidden>
           <select id="play-speed-${sid}" style="max-width:96px;">
             <option value="1.0">1.0x</option>
             <option value="1.5" selected>1.5x</option>
             <option value="0.5">0.5x</option>
           </select>
-          <label class="chk"><input type="checkbox" id="tilt-${sid}" /> 歪放 +12.5°</label>
+          <label class="chk"><input type="checkbox" id="tilt-${sid}" onchange="elBy('origin','${sid}').textContent=this.checked?'模拟歪放 +12.5° · 计入统计':'回放检测 · 计入统计'" /> 歪放 +12.5°</label>
         </div>
-        <button class="btn btn-primary btn-go" id="btn-run-${sid}" onclick="toggleRun('${sid}')">开始检测</button>
       </div>
 
       <div class="fp-bar" id="fp-bar-${sid}">
         <input id="fp-note-${sid}" placeholder="误判说明（可选）" />
-        <button class="btn" id="fp-btn-${sid}" onclick="pushFpVideo('${sid}')">误判视频反推</button>
+        <button class="btn" id="fp-btn-${sid}" onclick="pushFpVideo('${sid}')">申请误判复核</button>
         <a class="btn btn-link" id="fp-link-${sid}" target="_blank" style="display:none;color:#93c5fd;">去中枢 AI 调优 ↗</a>
       </div>
       <div class="ng-strip" id="ng-strip-${sid}"></div>
@@ -545,16 +643,23 @@ function setLayout(mode) {
 function onSrcChange(sid, val) {
   stopDetect(sid);
   ST[sid].mode = val;
+  const realCamera = val==='camera' || val==='hikvision';
+  elBy('opts',sid).hidden = true;
+  const toggle = elBy('origin',sid).nextElementSibling;
+  toggle.hidden = realCamera;
+  toggle.setAttribute('aria-expanded','false');
+  if (realCamera) elBy('tilt',sid).checked = false;
   document.getElementById(`desk-vid-${sid}`).style.display = val === 'desktop' ? 'block' : 'none';
   document.getElementById(`up-vid-${sid}`).style.display = val === 'upload' ? 'block' : 'none';
   document.getElementById(`hik-badge-${sid}`).style.display = val === 'hikvision' ? 'block' : 'none';
-  document.getElementById(`play-speed-${sid}`).style.display = val === 'desktop' ? 'block' : 'none';
+  document.getElementById(`play-speed-${sid}`).style.display = !realCamera ? 'block' : 'none';
   updateHikBadge(sid);
 }
 
 function updateHikBadge(sid) {
   const el = document.getElementById(`hik-badge-${sid}`);
-  if (el) el.textContent = ST[sid].hikUrl;
+  if (el) el.textContent = ST[sid].hikUrl.replace(/\/\/.*@/, '//');
+  elBy('origin',sid).textContent = ['upload','desktop'].includes(ST[sid].mode) ? '回放检测 · 计入统计' : '相机检测';
 }
 
 function syncHikUrl(sid) {
@@ -724,171 +829,307 @@ async function pushCapturedRow(idx, sid, filename) {
 // =========================================================================
 // LIVE DETECTION ENGINE (TAB 1)
 // =========================================================================
-function logLine(sid, html) {
-  const b = document.getElementById(`log-${sid}`);
-  b.innerHTML += `<div>${html}</div>`; b.scrollTop = b.scrollHeight;
+const elBy = (part,sid) => document.getElementById(part+'-'+sid);
+const escapeText = value => String(value ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') document.getElementById('edge-lb').classList.remove('open');
+});
+
+function logLine(sid, text, style='ev-sys') {
+  const box = elBy('log',sid), row = document.createElement('div');
+  row.textContent = text;
+  row.className = style;
+  box.append(row);
+  box.scrollTop = box.scrollHeight;
 }
+
+function verdict(sid, state, title, sub) {
+  elBy('v-banner',sid).className = 'verdict-banner vb-'+state;
+  elBy('v-big',sid).textContent = title;
+  elBy('v-big',sid).style.color = {pass:'var(--green)',ng:'var(--red)',hold:'var(--hold)',live:'#79b1ff'}[state] || '#bdd6ff';
+  elBy('v-sub',sid).textContent = sub;
+}
+
+const STEP_UI = Object.create(null);
+function _growSteps(st, n) {
+  for (let i = st.cells.length + 1; i <= Math.min(500, n); i++) {
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'st-cell'; b.disabled = true;
+    b.dataset.step = b.textContent = String(i); b.setAttribute('aria-label', `第 ${i} 步 · 未回报`);
+    st.cells.push(b); st.grid.appendChild(b);
+  }
+}
+function resetSteps(sid, total = 0) {
+  const host = elBy('steps', sid);
+  const st = (STEP_UI[sid] = { map: new Map(), cells: [], grid: null, note: null });
+  if (!host) return;
+  host.classList.add('steps-wrap');
+  const grid = document.createElement('div'), note = document.createElement('div');
+  grid.className = 'st-grid'; grid.setAttribute('role', 'group'); grid.setAttribute('aria-label', `${sid} 逐步判定`);
+  note.className = 'st-note'; note.setAttribute('aria-live', 'polite');
+  grid.addEventListener('click', (e) => {
+    const b = e.target.closest('button.st-ng'), step = b?.dataset.step, info = step && st.map.get(Number(step));
+    if (!info) return;
+    note.textContent = `第 ${step} 步异常 · ${info.reason}${info.img ? '' : '（无对应抓拍）'}`;
+    if (info.img) openEdgeLightbox(`${sid} · 第 ${step} 步 · ${info.reason}`, info.img);
+  });
+  st.grid = grid; st.note = note; host.replaceChildren(grid, note);
+  _growSteps(st, Math.max(0, Number(total) || 0));
+}
+function updateSteps(sid, d) {
+  if (!d.overall && !d.events?.length) return;
+  if (!STEP_UI[sid]) resetSteps(sid, d.required_steps || d.total_steps || 0);
+  const st = STEP_UI[sid]; if (!st.grid) return;
+  _growSteps(st, Math.max(st.cells.length, Number(d.required_steps || d.total_steps || 0)));
+  const mark = (step, status, reason, img) => {
+    const i = Number(step); if (!Number.isInteger(i) || i < 1 || i > 500) return; _growSteps(st, i);
+    const prev = st.map.get(i) || {}; if (status === 'OK' && prev.status === 'NG') return;
+    const next = { status, reason: reason || prev.reason || '', img: img || prev.img || '' };
+    st.map.set(i, next);
+    const b = st.cells[i - 1], ng = status === 'NG';
+    b.textContent = (ng ? '! ' : '✓ ') + i;
+    b.className = ng ? 'st-cell st-ng' : 'st-cell st-ok'; b.disabled = !ng;
+    b.title = ng ? `第 ${i} 步 异常 · ${next.reason || '缺陷'}${next.img ? '（点击查看抓拍）' : ''}` : `第 ${i} 步 通过`;
+    b.setAttribute('aria-label', b.title);
+  };
+  (d.events || []).forEach((ev) => (ev.status === 'OK' || ev.status === 'NG') && mark(ev.step, ev.status, ev.reason));
+  (d.defects || []).forEach((df) => mark(df.step, 'NG', df.reason || '异常'));
+  (d.ng_cards_b64 || []).forEach((c) => mark(c.step, 'NG', c.reason || '异常', c.jpg_b64 ? `data:image/jpeg;base64,${c.jpg_b64}` : ''));
+  if (d.overall === 'PASS') {
+    for (let i = 1; i <= st.cells.length; i++) if (!st.map.has(i)) mark(i, 'OK', '');
+  }
+  if (d.overall) {
+    const ngCnt = [...st.map.values()].filter((v) => v.status === 'NG').length;
+    st.note.textContent = ngCnt ? `点击异常步骤查看原因与抓拍` : '';
+  }
+}
+
+let scanFocusSid = null;
+function dropScanFocus(event) {
+  if (scanFocusSid && event.target !== elBy('sn',scanFocusSid)) scanFocusSid = null;
+}
+document.addEventListener('focusin',dropScanFocus,true);
+document.addEventListener('pointerdown',dropScanFocus,true);
+window.addEventListener('blur',() => { scanFocusSid = null; });
+
+function restoreScanFocus(sid, isPass) {
+  if (scanFocusSid !== sid) return;
+  scanFocusSid = null;
+  const input = elBy('sn',sid), active = document.activeElement;
+  if (!isPass || input.disabled || !input.offsetParent || document.hidden) return;
+  if (document.querySelector('.lb-bg.open, dialog[open], [role="dialog"]:not([hidden])')) return;
+  if (active && ![document.body, document.documentElement, input].includes(active)) return;
+  input.focus({preventScroll:true});
+}
+
 function setRunUI(sid, running) {
-  ST[sid].running = running;
-  const b = document.getElementById(`btn-run-${sid}`);
-  b.className = running ? 'btn btn-stop btn-go' : 'btn btn-primary btn-go';
-  b.textContent = running ? '停止检测' : '开始检测';
+  const s = ST[sid], btn = elBy('btn-run',sid);
+  s.running = running;
+  btn.disabled = !s.manifest;
+  btn.className = 'btn btn-go '+(running ? 'btn-stop' : 'btn-primary');
+  btn.textContent = running ? '停止检测' : '开始检测';
+  for (const part of ['sn','src-sel','desk-vid','up-vid','play-speed','tilt','again']) elBy(part,sid).disabled = running;
 }
+
+function releaseRun(sid) {
+  const s = ST[sid];
+  const ws = s.ws;
+  s.ws = null;
+  s.token = null;
+  clearTimeout(s.stopTimer);
+  clearInterval(s.camTimer);
+  if (ws) ws.close();
+  if (s.camStream) {
+    s.camStream.getTracks().forEach(track => track.stop());
+    s.camStream = null;
+    elBy('raw-cam',sid).srcObject = null;
+  }
+  setRunUI(sid,false);
+}
+
+function failRun(sid,reason) {
+  releaseRun(sid);
+  restoreScanFocus(sid,false);
+  verdict(sid,'hold','检测中断',reason);
+  elBy('scene',sid).textContent = '未获得最终判定';
+  elBy('live-img',sid).style.display = 'none';
+  elBy('vp-empty',sid).style.display = 'grid';
+  elBy('hint',sid).textContent = '参考样板 · 检查采集后重试';
+  logLine(sid,reason,'ev-ng');
+}
+
 function stopDetect(sid) {
   const s = ST[sid];
-  if (s.camTimer) { clearInterval(s.camTimer); s.camTimer = null; }
-  if (s.ws && s.ws.readyState === WebSocket.OPEN) { try { s.ws.send(JSON.stringify({ type: 'stop' })); } catch (e) {} }
-  setRunUI(sid, false);
+  if (!s.running) return;
+  clearInterval(s.camTimer);
+  if (s.ws?.readyState !== WebSocket.OPEN) return failRun(sid,'启动已取消，请重新检测');
+  s.ws.send(JSON.stringify({type:'stop'}));
+  elBy('btn-run',sid).disabled = true;
+  elBy('btn-run',sid).textContent = '正在停止…';
+  s.stopTimer = setTimeout(() => failRun(sid,'未收到停止回执，请核对本机记录'),10000);
 }
 function toggleRun(sid) { ST[sid].running ? stopDetect(sid) : startRun(sid); }
-
-async function startRun(sid) {
-  stopDetect(sid);
-  const s = ST[sid];
-  document.getElementById(`log-${sid}`).innerHTML = '';
-  document.getElementById(`ng-strip-${sid}`).innerHTML = '';
-  document.getElementById(`fp-bar-${sid}`).style.display = 'none';
-  document.getElementById(`fp-link-${sid}`).style.display = 'none';
-  document.getElementById(`fp-btn-${sid}`).disabled = false;
-  document.getElementById(`fp-btn-${sid}`).textContent = '误判视频反推';
-  document.getElementById(`prog-${sid}`).style.width = '0%';
-  document.getElementById(`v-banner-${sid}`).className = 'verdict-banner vb-live';
-  document.getElementById(`v-big-${sid}`).textContent = 'RUNNING';
-  document.getElementById(`v-big-${sid}`).style.color = '#60a5fa';
-  document.getElementById(`v-sub-${sid}`).textContent = '实时检测中';
-  document.getElementById(`m-ng-${sid}`).textContent = '0';
-
-  const sn = document.getElementById(`sn-${sid}`).value;
-  const tilt = document.getElementById(`tilt-${sid}`).checked;
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-
-  if (s.mode === 'camera') { await startCamRun(sid, sn); return; }
-
-  document.getElementById(`raw-cam-${sid}`).style.display = 'none';
-  document.getElementById(`vp-empty-${sid}`).style.display = 'none';
-  document.getElementById(`live-img-${sid}`).style.display = 'block';
-
-  if (s.mode === 'hikvision') {
-    const url = ST[sid].hikUrl.trim();
-    if (!url) { setRunUI(sid, false); return toast('请先在「相机与采集」配置海康流地址'); }
-    const ws = new WebSocket(`${proto}://${location.host}/ws/hikvision_stream`);
-    s.ws = ws; setRunUI(sid, true);
-    ws.onopen = () => ws.send(JSON.stringify({ station_id: sid, stream_url: url, mode: 'inspect', sn, simulate_tilt: tilt }));
-    ws.onmessage = e => onWsMsg(sid, JSON.parse(e.data));
-    ws.onclose = () => setRunUI(sid, false);
-    return;
-  }
-
-  let sourceType = 'desktop', filename = document.getElementById(`desk-vid-${sid}`).value;
-  if (s.mode === 'upload') {
-    const f = document.getElementById(`up-vid-${sid}`).files[0];
-    if (!f) { setRunUI(sid, false); return toast('请选择视频文件'); }
-    const fd = new FormData(); fd.append('file', f);
-    const up = await (await fetch('/api/upload_temp_video', { method: 'POST', body: fd })).json();
-    sourceType = 'upload'; filename = up.temp_name;
-  }
-
-  const ws = new WebSocket(`${proto}://${location.host}/ws/stream_video`);
-  s.ws = ws; setRunUI(sid, true);
-  ws.onopen = () => ws.send(JSON.stringify({
-    station_id: sid, source_type: sourceType, filename, sn, simulate_tilt: tilt,
-    speed: parseFloat(document.getElementById(`play-speed-${sid}`).value || '1.5'),
-  }));
-  ws.onmessage = e => onWsMsg(sid, JSON.parse(e.data));
-  ws.onclose = () => setRunUI(sid, false);
+function retest(sid) {
+  if (!ST[sid].last || ST[sid].running) return;
+  elBy('sn',sid).value = ST[sid].last.sn;
+  startRun(sid);
 }
 
-async function startCamRun(sid, sn) {
+async function startRun(sid, fromScan=false) {
   const s = ST[sid];
-  if (!s.camStream) {
-    try {
-      s.camStream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, frameRate: 30 }, audio: false });
-      document.getElementById(`raw-cam-${sid}`).srcObject = s.camStream;
-    } catch (e) { setRunUI(sid, false); return toast('无法打开摄像头: ' + e.message); }
+  if (s.running || !s.manifest) return toast('请确认工位已加载算法包');
+  const mode = s.mode, file = elBy('up-vid',sid).files[0];
+  const sn = elBy('sn',sid).value.trim();
+  if (mode === 'upload' && !file) return toast('请选择视频文件');
+  if (mode === 'desktop' && !elBy('desk-vid',sid).value) return toast('请选择样本或切换采集源');
+  if (mode === 'hikvision' && !s.hikUrl.trim()) return toast('请先配置相机流地址');
+  const token = s.token = Symbol();
+  scanFocusSid = fromScan ? sid : null;
+  elBy('fp-note',sid).value = '';
+  setRunUI(sid,true);
+  resetSteps(sid,s.manifest.step_count);
+  s.last = null;
+  elBy('log',sid).replaceChildren();
+  elBy('ng-strip',sid).replaceChildren();
+  elBy('fp-bar',sid).style.display = 'none';
+  elBy('fp-link',sid).style.display = 'none';
+  elBy('notice',sid).hidden = true;
+  elBy('prog',sid).style.cssText = 'width:0%';
+  elBy('live-img',sid).style.display = 'none';
+  elBy('vp-empty',sid).style.display = 'grid';
+  elBy('hint',sid).textContent = '正在连接采集源…';
+  elBy('scene',sid).textContent = '准备检测';
+  elBy('m-ng',sid).textContent = '0';
+  elBy('m-ang',sid).textContent = '—';
+  elBy('m-step',sid).textContent = '0 / '+s.manifest.step_count;
+  verdict(sid,'live','检测中',sn || '本次自动编号');
+  try {
+    const config = {station_id:sid,sn,simulate_tilt:elBy('tilt',sid).checked};
+    let endpoint = 'stream_video', grab;
+    if (mode === 'camera') {
+      endpoint = 'live_camera';
+      const stream = await navigator.mediaDevices.getUserMedia({video:{width:1280,height:720},audio:false});
+      if (s.token !== token) return stream.getTracks().forEach(t=>t.stop());
+      const v = elBy('raw-cam',sid), c = document.createElement('canvas');
+      s.camStream = v.srcObject = stream;
+      await v.play();
+      if (s.token !== token) return;
+      c.width = 640;
+      c.height = Math.round(640*v.videoHeight/v.videoWidth);
+      grab = () => {
+        c.getContext('2d').drawImage(v,0,0,c.width,c.height);
+        return c.toDataURL('image/jpeg',0.8).split(',')[1];
+      };
+      Object.assign(config,{type:'start',fps:12,bg_jpg_b64:grab()});
+    } else if (mode === 'hikvision') {
+      endpoint = 'hikvision_stream';
+      Object.assign(config,{stream_url:s.hikUrl.trim(),mode:'inspect'});
+    } else {
+      config.source_type = mode;
+      config.speed = Number(elBy('play-speed',sid).value);
+      config.filename = elBy('desk-vid',sid).value;
+      if (mode === 'upload') {
+        const fd = new FormData();
+        fd.append('file',file);
+        const up = await (await fetch('/api/upload_temp_video',{method:'POST',body:fd})).json();
+        if (s.token !== token) return;
+        if (!up.temp_name) throw new Error(up.detail || '视频上传失败');
+        config.filename = up.temp_name;
+      }
+    }
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    const ws = s.ws = new WebSocket(`${proto}://${location.host}/ws/${endpoint}`);
+    ws.onopen = () => {
+      if (s.ws !== ws) return;
+      ws.send(JSON.stringify(config));
+      if (grab) s.camTimer = setInterval(() => {
+        if (s.ws===ws && ws.readyState===WebSocket.OPEN && !ws.bufferedAmount)
+          ws.send(JSON.stringify({type:'frame',jpg_b64:grab()}));
+      },85);
+    };
+    ws.onmessage = e => {
+      if (s.ws === ws) onWsMsg(sid,JSON.parse(e.data));
+    };
+    ws.onclose = () => {
+      if (s.ws === ws) failRun(sid,'连接已断开，请核对记录并复测');
+    };
+  } catch (err) {
+    if (s.token === token) failRun(sid,err.message);
   }
-  const v = document.getElementById(`raw-cam-${sid}`), c = document.getElementById('cap-canvas');
-  const grab = () => {
-    c.width = 640; c.height = Math.round((v.videoHeight / (v.videoWidth || 1)) * 640) || 480;
-    c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
-    return c.toDataURL('image/jpeg', 0.78).split(',')[1];
-  };
-  document.getElementById(`vp-empty-${sid}`).style.display = 'none';
-  document.getElementById(`live-img-${sid}`).style.display = 'block';
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const ws = new WebSocket(`${proto}://${location.host}/ws/live_camera`);
-  s.ws = ws; setRunUI(sid, true);
-  ws.onopen = () => {
-    ws.send(JSON.stringify({ type: 'start', station_id: sid, sn, fps: 12.0, bg_jpg_b64: grab() }));
-    s.camTimer = setInterval(() => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'frame', jpg_b64: grab() })); }, 85);
-  };
-  ws.onmessage = e => onWsMsg(sid, JSON.parse(e.data));
-  ws.onclose = () => { if (s.camTimer) { clearInterval(s.camTimer); s.camTimer = null; } setRunUI(sid, false); };
 }
 
-function onWsMsg(sid, d) {
-  if (d.type === 'error') {
-    document.getElementById(`v-banner-${sid}`).className = 'verdict-banner vb-ng';
-    document.getElementById(`v-big-${sid}`).textContent = 'ERROR';
-    document.getElementById(`v-big-${sid}`).style.color = '#f87171';
-    document.getElementById(`v-sub-${sid}`).textContent = d.msg;
-    toast(`${sid}: ${d.msg}`); setRunUI(sid, false); return;
-  }
-  if (d.type === 'frame') {
-    document.getElementById(`live-img-${sid}`).src = 'data:image/jpeg;base64,' + d.jpg_b64;
-    document.getElementById(`m-step-${sid}`).textContent = `${d.step} / ${d.total_steps}`;
-    document.getElementById(`m-ang-${sid}`).textContent = d.aligned ? `${d.angle_deg>=0?'+':''}${d.angle_deg}°` : '追踪中';
-    document.getElementById(`m-ng-${sid}`).textContent = d.ng_count;
-    document.getElementById(`m-ng-${sid}`).style.color = d.ng_count > 0 ? 'var(--red)' : 'var(--text)';
-    if (d.total_frames) document.getElementById(`prog-${sid}`).style.width = Math.min(100, d.frame_idx * 100 / d.total_frames).toFixed(1) + '%';
-    else if (d.total_steps) document.getElementById(`prog-${sid}`).style.width = Math.min(100, d.step * 100 / d.total_steps).toFixed(1) + '%';
-    if (d.ng_count > 0) {
-      document.getElementById(`v-banner-${sid}`).className = 'verdict-banner vb-ng';
-      document.getElementById(`v-big-${sid}`).textContent = `NG (${d.ng_count})`;
-      document.getElementById(`v-big-${sid}`).style.color = '#f87171';
-    }
-    if (d.events && d.events.length) {
-      d.events.forEach(ev => logLine(sid, ev.status === 'NG' ? `<span class="ev-ng">NG  Step ${ev.step}: ${ev.reason}</span>` : `<span class="ev-ok">OK  Step ${ev.step}</span>`));
-    }
+function onWsMsg(sid,d) {
+  const s = ST[sid];
+  if (d.type==='error') return failRun(sid,d.msg);
+  if (!['frame','final'].includes(d.type)) return;
+  const final = d.type === 'final';
+  updateSteps(sid,d);
+  const steps = final ? d.checked_steps : d.step, total = final ? d.required_steps : d.total_steps;
+  elBy('vp-empty',sid).style.display = 'none';
+  elBy('scene',sid).textContent = final ? '检测抓拍' : '实时画面';
+  const img = elBy('live-img',sid);
+  img.src = 'data:image/jpeg;base64,' + (final ? d.overview_jpg_b64 : d.jpg_b64);
+  img.style.display = 'block';
+  elBy('m-step',sid).textContent = `${steps} / ${total}`;
+  elBy('m-ng',sid).textContent = d.ng_count;
+  elBy('m-ang',sid).textContent = (d.ecc>0) ? d.angle_deg+'°' : '—';
+  elBy('prog',sid).style.width = (total ? Math.min(100,steps*100/total) : 0)+'%';
+  if (!final) {
+    if (d.ng_count) verdict(sid,'ng','发现异常','继续采集，等待最终判定');
+    for (const ev of d.events || []) logLine(sid,`第 ${ev.step} 步 · ${ev.reason}`,ev.status==='NG'?'ev-ng':'ev-ok');
     return;
   }
-  if (d.type === 'final') {
-    if (ST[sid].camTimer) { clearInterval(ST[sid].camTimer); ST[sid].camTimer = null; }
-    setRunUI(sid, false);
-    document.getElementById(`prog-${sid}`).style.width = '100%';
-    const ok = (d.overall === 'PASS');
-    document.getElementById(`v-banner-${sid}`).className = 'verdict-banner ' + (ok ? 'vb-pass' : 'vb-ng');
-    document.getElementById(`v-big-${sid}`).textContent = ok ? 'PASS' : `NG (${d.ng_count})`;
-    document.getElementById(`v-big-${sid}`).style.color = ok ? '#34d399' : '#f87171';
-    document.getElementById(`v-sub-${sid}`).textContent = `${d.sn} · ${d.model_code} ${d.pack_version} · ${d.hub_reported ? '已上报' : '离线缓存'}`;
-    document.getElementById(`m-ang-${sid}`).textContent = `${d.angle_deg>=0?'+':''}${d.angle_deg}°`;
-    document.getElementById(`m-ng-${sid}`).textContent = d.ng_count;
-    if (d.overview_jpg_b64) {
-      document.getElementById(`live-img-${sid}`).src = 'data:image/jpeg;base64,' + d.overview_jpg_b64;
-      document.getElementById(`live-img-${sid}`).style.display = 'block';
-    }
-    if (d.ng_cards_b64 && d.ng_cards_b64.length) {
-      document.getElementById(`ng-strip-${sid}`).innerHTML = d.ng_cards_b64.map(c => `
-        <div class="ng-card" onclick="document.getElementById('live-img-${sid}').src='data:image/jpeg;base64,${c.jpg_b64}'">
-          <div class="nt">Step ${c.step}: ${c.reason}</div>
-          <img src="data:image/jpeg;base64,${c.jpg_b64}" />
-        </div>
-      `).join('');
-    }
-    if (!ok && d.can_push_fp) {
-      document.getElementById(`fp-bar-${sid}`).style.display = 'flex';
-      const firstReason = (d.defects && d.defects.length) ? `Step ${d.defects[0].step}: ${d.defects[0].reason}` : '';
-      document.getElementById(`fp-note-${sid}`).value = firstReason ? `误报: ${firstReason}` : '';
-    }
-    logLine(sid, `<span class="ev-sys">[DONE] ${d.overall} (NG=${d.ng_count}, ECC=${d.ecc})</span>`);
-    pollStatus();
-    loadLocalRecords();
+  releaseRun(sid);
+  s.last = d;
+  const ok = d.overall==='PASS', ng = d.overall==='NG';
+  const defect = d.defects?.[0];
+  const action = ok ? '换件后可继续检测' : ng ? (defect ? `第 ${defect.step} 步 · ${defect.reason}，请隔离复核` : '发现不良，请隔离复核') :
+    steps===total ? '周期中断，请确认采集结束信号并复测' : '暂停放行 · 检查采集源，重新采集完整灯序';
+  verdict(sid,ok?'pass':ng?'ng':'hold',ok?'通过 PASS':ng?'不良 NG':'未检完',action);
+  elBy('notice',sid).hidden = false;
+  elBy('prog',sid).style.background = ok?'var(--green)':ng?'var(--red)':'var(--hold)';
+  elBy('sn',sid).value = '';
+  restoreScanFocus(sid,ok);
+  if (ng && d.can_push_fp) {
+    elBy('fp-bar',sid).style.display='flex';
+    elBy('fp-note',sid).value = '';
   }
+  for (const card of d.ng_cards_b64 || []) {
+    const btn = document.createElement('button');
+    btn.className = 'ng-card';
+    const title = document.createElement('div'), preview = new Image();
+    title.className = 'nt';
+    title.textContent = `第 ${card.step} 步 · ${card.reason}`;
+    preview.src = 'data:image/jpeg;base64,' + card.jpg_b64;
+    btn.append(title,preview);
+    btn.onclick = () => openEdgeLightbox(title.textContent,preview.src);
+    elBy('ng-strip',sid).append(btn);
+  }
+  logLine(sid,`${d.sn} · ${d.overall} · 覆盖 ${steps}/${total} 步 · ECC ${d.ecc}`);
+  syncNotice(sid,d);
+  pollStatus();
+  loadLocalRecords();
+}
+
+function syncNotice(sid,r) {
+  const s = ST[sid];
+  if (s.last?.local_id!==r.local_id) return;
+  s.last.hub_reported = r.hub_reported;
+  s.last.fp_pushed = r.fp_pushed;
+  elBy('action',sid).textContent = `${r.sn} · ${r.model_code} ${r.pack_version} · ${(r.total_ms/1000).toFixed(1)} s · ${r.hub_reported?'已同步':'本机已存，待同步'}`;
+  const btn = elBy('fp-btn',sid);
+  btn.disabled = !r.hub_reported || r.fp_pushed || s.pushing===r.local_id;
+  btn.textContent = r.fp_pushed?'已送审':!r.hub_reported?'等待同步':s.pushing===r.local_id?'提交中':'申请误判复核';
 }
 
 async function pushFpVideo(sid, localId='', btnEl=null) {
+  const s = ST[sid];
+  localId = localId || s.last?.local_id;
+  if (!localId || s.pushing) return;
+  s.pushing = localId;
   const btn = btnEl || document.getElementById(`fp-btn-${sid}`);
   const link = btnEl ? null : document.getElementById(`fp-link-${sid}`);
-  const note = btnEl ? '本机记录误判反推' : document.getElementById(`fp-note-${sid}`).value.trim();
+  const note = btnEl ? '本机记录申请复核' : document.getElementById(`fp-note-${sid}`).value.trim();
   btn.disabled = true; btn.textContent = '反推中';
   try {
     const r = await (await fetch('/api/push_fp_video', {
@@ -896,13 +1137,19 @@ async function pushFpVideo(sid, localId='', btnEl=null) {
       body: JSON.stringify({ station_id: sid, note, local_id: localId })
     })).json();
     if (!r.ok) throw new Error(r.detail || '反推失败');
-    btn.textContent = '已反推';
+    if (!btnEl && s.last?.local_id!==localId) return;
+    btn.textContent = '已送审';
     if (link) { link.href = r.hub_workbench_url; link.style.display = 'inline-flex'; }
-    toast(`${sid} 误判视频已反推至中枢`);
-    loadLocalRecords();
+    toast(`${sid} 已提交视频，请在中枢查看复核进度`);
   } catch (e) {
-    btn.disabled = false; btn.textContent = '误判视频反推';
+    if (btnEl || s.last?.local_id===localId) {
+      btn.disabled = false;
+      btn.textContent = '申请误判复核';
+    }
     toast(e.message);
+  } finally {
+    s.pushing = null;
+    loadLocalRecords();
   }
 }
 
@@ -916,64 +1163,106 @@ function setRecFilter(val, btn) {
   loadLocalRecords();
 }
 
+let recordRequest = 0;
 async function loadLocalRecords() {
+  const n = ++recordRequest;
   const sid = document.getElementById('rec-flt-st').value;
-  const [allRows, rows] = await Promise.all([
-    (await fetch('/api/local_records')).json(),
-    (await fetch(`/api/local_records?station_id=${encodeURIComponent(sid)}&overall=${encodeURIComponent(recFilterOverall)}`)).json()
-  ]);
+  const query = document.getElementById('rec-sn').value.trim().toLowerCase();
+  const response = await fetch('/api/local_records');
+  if (!response.ok) return;
+  const allRows = await response.json();
+  if (n !== recordRequest) return;
+  const rows = allRows.filter(r=>(!sid || r.station_id===sid) && (!recFilterOverall || r.overall===recFilterOverall) && r.sn.toLowerCase().includes(query));
+  for (const station of STATION_IDS) {
+    const recent = allRows.find(r=>r.local_id===ST[station].last?.local_id);
+    if (recent) syncNotice(station,recent);
+  }
   document.getElementById('tab-rec-cnt').textContent = allRows.length;
-  const pCnt = allRows.filter(r => r.overall === 'PASS').length;
-  const nCnt = allRows.length - pCnt;
+  const pCnt = allRows.filter(r=>r.overall==='PASS').length;
+  const nCnt = allRows.filter(r=>r.overall==='NG').length;
+  document.getElementById('rk-hold').textContent = allRows.length-pCnt-nCnt;
   document.getElementById('rk-total').textContent = allRows.length;
   document.getElementById('rk-pass').textContent = pCnt;
   document.getElementById('rk-ng').textContent = nCnt;
-  document.getElementById('rk-yield').textContent = allRows.length ? ((pCnt * 100) / allRows.length).toFixed(1) + '%' : '-';
-
-  document.getElementById('tb-local-rec').innerHTML = rows.length ? rows.map(r => `
-    <tr>
-      <td style="color:var(--muted);white-space:nowrap;">${r.created_at}</td>
-      <td style="white-space:nowrap;">${r.station_id}</td>
-      <td style="font-weight:600;white-space:nowrap;">${r.sn}</td>
-      <td style="white-space:nowrap;">${r.model_code} <span style="color:var(--muted);">${r.pack_version}</span></td>
-      <td style="white-space:nowrap;"><span class="tag ${r.overall==='PASS'?'tag-pass':'tag-ng'}">${r.overall}${r.ng_count>0?' '+r.ng_count:''}</span></td>
-      <td style="font-size:12px;color:${r.overall==='NG'?'#fca5a5':'var(--muted)'};">${r.defects && r.defects.length ? `Step ${r.defects[0].step}: ${r.defects[0].reason}` : `${r.checked_steps} 步正常`}</td>
-      <td style="white-space:nowrap;"><span class="tag ${r.hub_reported?'tag-pass':''}">${r.hub_reported?'已上报':'离线缓存'}</span></td>
-      <td style="white-space:nowrap;">
-        <button class="btn btn-xs" onclick="openEdgeLightbox('${r.sn} · ${r.model_code}', '${r.overview_url}')">看图</button>
-        ${r.overall==='NG' && r.can_push_fp ? `<button class="btn btn-xs" ${r.fp_pushed?'disabled':''} onclick="pushFpVideo('${r.station_id}', '${r.local_id}', this)">${r.fp_pushed?'已反推':'反推中枢'}</button>` : ''}
-      </td>
-    </tr>
-  `).join('') : '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:20px;">暂无符合条件的记录</td></tr>';
+  document.getElementById('rk-yield').textContent = pCnt+nCnt ? (100*pCnt/(pCnt+nCnt)).toFixed(1)+'%' : '—';
+  const body = document.getElementById('tb-local-rec');
+  body.innerHTML = rows.map(r => {
+    const [tone,label] = r.overall==='PASS'?['pass','PASS']:r.overall==='NG'?['ng','NG']:['hold','未检完'];
+    const issue = r.defects?.[0];
+    const detail = issue ? `第 ${issue.step} 步 · ${issue.reason}` : label==='未检完'?'请重新采集':'完整通过';
+    return `<tr>
+      <td>${escapeText(r.created_at)}</td>
+      <td>${escapeText(r.station_id)}</td>
+      <td><b>${escapeText(r.sn)}</b></td>
+      <td>${escapeText(r.model_code)} ${escapeText(r.pack_version)}</td>
+      <td><span class="tag tag-${tone}">${label}</span></td>
+      <td>${r.checked_steps}/${r.required_steps} 步 · ${escapeText(detail)}</td>
+      <td>${r.hub_reported?'已同步':'待补传'}</td>
+      <td><button class="btn btn-xs" data-picture>看图</button>
+      ${r.overall==='NG' && r.can_push_fp ? `<button data-review class="btn btn-xs" ${r.fp_pushed||!r.hub_reported?'disabled':''}>${r.fp_pushed?'已送审':'申请复核'}</button>` : ''}</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="8" style="text-align:center;padding:20px">没有符合条件的记录</td></tr>';
+  rows.forEach((r,index)=>{
+    const tr = body.rows[index];
+    tr.querySelector('[data-picture]').onclick = ()=>openEdgeLightbox(r.sn+' · '+r.model_code,r.overview_url);
+    tr.querySelector('[data-review]')?.addEventListener('click', e=>pushFpVideo(r.station_id,r.local_id,e.currentTarget));
+  });
 }
 
 async function loadDesktop() {
   desktopList = await (await fetch('/api/desktop_videos')).json();
-  const opts = desktopList.map(v => `<option value="${v.filename}">${v.filename}</option>`).join('');
-  STATION_IDS.forEach(sid => { const el = document.getElementById(`desk-vid-${sid}`); if (el) el.innerHTML = opts; });
+  for (const sid of STATION_IDS) {
+    const sel = elBy('desk-vid',sid);
+    sel.replaceChildren(...desktopList.map(v=>new Option(v.filename,v.filename)));
+    if (!desktopList.length) sel.append(new Option('暂无样本，请切换采集源',''));
+  }
 }
 
 async function pollStatus() {
   try {
     const data = await (await fetch('/api/status')).json();
+    document.getElementById('hub-home').href = data.hub_url;
+    document.getElementById('hub-analysis').href = data.hub_url+'/?view=analytics';
     document.getElementById('hub-pill').innerHTML = data.hub_online
       ? '<span class="dot dot-on"></span><span>中枢在线</span>'
       : '<span class="dot dot-off"></span><span>离线模式</span>';
     STATION_IDS.forEach(sid => {
       const s = data.stations && data.stations[sid];
       if (!s) return;
-      const yr = s.total_run ? ((s.pass_run * 100) / s.total_run).toFixed(1) + '%' : '-';
-      document.getElementById(`shift-${sid}`).textContent = `本班次 ${s.total_run} · 良率 ${yr}`;
-      if (s.manifest) {
-        ST[sid].manifest = s.manifest;
-        document.getElementById(`pack-${sid}`).textContent = `${s.manifest.model_code} ${s.manifest.version} · ${s.manifest.step_count}步`;
-        if (ST[sid].lastPackId !== null && ST[sid].lastPackId !== s.loaded_pack_id) {
-          toast(`${sid} 已切换算法: ${s.manifest.model_code} ${s.manifest.version}`);
+      const state = ST[sid];
+      const effective = s.total_run - s.incomplete_run;
+      const yr = effective ? (s.pass_run*100/effective).toFixed(1)+'%' : '—';
+      elBy('shift',sid).textContent = `本次开机 ${s.total_run} 次 · 良率 ${yr}`;
+      if (!s.manifest && !state.running) {
+        state.manifest = null;
+        state.lastPackId = null;
+        elBy('btn-run',sid).disabled = true;
+        elBy('pack',sid).textContent = '等待下发';
+        verdict(sid,'hold','等待算法包',s.last_sync_msg || '请从中枢下发已验证版本');
+        return;
+      }
+      if (state.running) return;
+      if (state.lastPackId !== s.loaded_pack_id) {
+        if (state.lastPackId!==null) toast(sid+' 切换至 '+s.manifest.model_code+' '+s.manifest.version);
+        state.manifest = s.manifest;
+        state.lastPackId = s.loaded_pack_id;
+        elBy('pack',sid).textContent = `${s.manifest.model_code}  ${s.manifest.version} · ${s.manifest.step_count}步`;
+        elBy('btn-run',sid).disabled = false;
+        if (!state.last) {
+          verdict(sid,'ready','就绪','扫码回车，或直接开始检测');
+          elBy('m-step',sid).textContent = '0 / '+s.manifest.step_count;
         }
-        ST[sid].lastPackId = s.loaded_pack_id;
+        const ref = elBy('ref',sid);
+        ref.hidden = !s.preview_b64;
+        if (s.preview_b64) ref.src = 'data:image/png;base64,'+s.preview_b64;
+        elBy('hint',sid).textContent = ref.hidden?'等待采集':'参考样板 · 尚未开始检测';
       }
     });
-  } catch (e) {}
+    if (STATION_IDS.some(id=>ST[id].last && !ST[id].last.hub_reported) ||
+        document.getElementById('view-records').classList.contains('active')) await loadLocalRecords();
+  } catch (e) {
+    document.getElementById('hub-pill').textContent = '检测端连接异常';
+  }
 }
 
 buildDetectDOM();

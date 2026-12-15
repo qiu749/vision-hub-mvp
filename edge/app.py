@@ -4,7 +4,11 @@ import json
 import base64
 import shutil
 import asyncio
+from contextlib import asynccontextmanager
 import threading
+import uuid
+import hashlib
+from edge.records import RecordStore
 import datetime
 from urllib.parse import quote
 import cv2
@@ -22,15 +26,32 @@ from core.realtime_inspector import RealtimeInspectionSession
 os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp|stimeout;5000000|rw_timeout;5000000")
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CACHE_DIR = os.path.join(BASE_DIR, "edge_cache")
+CACHE_DIR = os.environ.get("VISION_EDGE_CACHE_DIR") or os.path.join(BASE_DIR, "edge_cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 DESKTOP_DIR = os.path.expanduser("~/Desktop")
 
-HUB_URL = os.environ.get("VISION_HUB_URL", "http://127.0.0.1:8088")
+HUB_URL = os.environ.get("VISION_HUB_URL", "http://127.0.0.1:8088").rstrip("/")
 STATION_IDS = ["STATION-01", "STATION-02"]
 
-app = FastAPI(title="产线双工位实时视觉检测端")
+@asynccontextmanager
+async def lifespan(app):
+    stop = threading.Event()
+    workers = [
+        threading.Thread(target=records.sync, args=(f"{HUB_URL}/api/results/report", stop), daemon=True),
+        threading.Thread(target=heartbeat_loop, args=(stop,), daemon=True),
+    ]
+    for worker in workers:
+        worker.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        records.wakeup.set()
+        await asyncio.gather(*(asyncio.to_thread(worker.join, 1.0) for worker in workers))
+
+
+app = FastAPI(title="产线双工位实时视觉检测端", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -51,7 +72,7 @@ class StationState:
         self.last_sync_msg = "初始化中"
         self.total_run = 0
         self.pass_run = 0
-        self.last_run_info = None  # Stores latest run metadata + source video path for FP pushback
+        self.incomplete_run = 0
         self.last_captured_video = None  # Stores latest captured sample video from Hikvision/camera
         self.hik_cfg = {
             "ip": default_ip,
@@ -67,8 +88,7 @@ STATIONS: dict[str, StationState] = {
     "STATION-01": StationState("STATION-01", "产线1号工位", "192.168.1.64"),
     "STATION-02": StationState("STATION-02", "产线2号工位", "192.168.1.65"),
 }
-LOCAL_RECORDS: list[dict] = []  # Recent inspection records on this edge PC (offline-safe audit log)
-RECORDS_LOCK = threading.Lock()
+records = RecordStore(os.path.join(CACHE_DIR, "inspections.db"))
 
 
 def get_station(station_id: str) -> StationState:
@@ -86,10 +106,12 @@ def build_hik_rtsp_url(ip: str, port: int, username: str, password: str, channel
     return f"rtsp://{auth}{ip.strip()}:{int(port or 554)}/Streaming/Channels/{ch}"
 
 
-def hot_load_pack_from_hub(st: StationState, pack_id: int):
+def hot_load_pack_from_hub(st: StationState, pack_id: int, expected_hash: str):
     url = f"{HUB_URL}/api/packs/{pack_id}/download"
     r = requests.get(url, timeout=15)
     r.raise_for_status()
+    if not expected_hash or hashlib.sha256(r.content).hexdigest() != expected_hash:
+        raise ValueError("下发文件与验证通过的算法包不一致")
     dst = os.path.join(CACHE_DIR, f"pack_{pack_id}.zip")
     with open(dst, "wb") as f:
         f.write(r.content)
@@ -103,9 +125,11 @@ def hot_load_pack_from_hub(st: StationState, pack_id: int):
     print(f"[EDGE:{st.station_id}] Hot-loaded pack #{pack_id}: {loaded['manifest']['model_code']} {loaded['manifest']['version']}")
 
 
-def heartbeat_loop():
-    while True:
+def heartbeat_loop(stop):
+    while not stop.is_set():
         for st in STATIONS.values():
+            if stop.is_set():
+                return
             try:
                 with st.lock:
                     lid = st.loaded_pack_id
@@ -127,22 +151,18 @@ def heartbeat_loop():
                     st.hub_online = True
                     data = resp.json()
                     tp = data.get("target_pack")
+                    if data.get("blocked"):
+                        st.last_sync_msg = data["blocked"]
                     if tp and tp["id"] != lid:
                         try:
-                            hot_load_pack_from_hub(st, tp["id"])
+                            hot_load_pack_from_hub(st, tp["id"], tp.get("sha256", ""))
                         except Exception as e:
                             st.last_sync_msg = f"拉取算法包 #{tp['id']} 失败: {e}"
                 else:
                     st.hub_online = False
             except Exception:
                 st.hub_online = False
-        time.sleep(2.0)
-
-
-@app.on_event("startup")
-def start_bg_sync():
-    t = threading.Thread(target=heartbeat_loop, daemon=True)
-    t.start()
+        stop.wait(2.0)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -170,6 +190,7 @@ def _serialize_station(st: StationState) -> dict:
             "last_sync_msg": st.last_sync_msg,
             "total_run": st.total_run,
             "pass_run": st.pass_run,
+            "incomplete_run": st.incomplete_run,
             "hik_cfg": dict(st.hik_cfg),
         }
 
@@ -205,7 +226,7 @@ def list_desktop_videos():
 
 @app.post("/api/upload_temp_video")
 async def upload_temp_video(file: UploadFile = File(...)):
-    name = f"up_{int(time.time()*1000)}_{os.path.basename(file.filename)}"
+    name = f"up_{uuid.uuid4().hex}_{os.path.basename(file.filename)}"
     dst = os.path.join(CACHE_DIR, name)
     with open(dst, "wb") as f:
         shutil.copyfileobj(file.file, f)
@@ -459,13 +480,7 @@ class PushFpReq(BaseModel):
 
 @app.get("/api/local_records")
 def get_local_records(station_id: str = "", overall: str = ""):
-    with RECORDS_LOCK:
-        rows = list(LOCAL_RECORDS)
-    if station_id:
-        rows = [r for r in rows if r["station_id"] == station_id]
-    if overall in ("PASS", "NG"):
-        rows = [r for r in rows if r["overall"] == overall]
-    return rows[:100]
+    return records.list(station_id, overall)
 
 
 @app.get("/api/captured_list")
@@ -492,9 +507,11 @@ def list_captured_videos():
 @app.get("/api/captured/{filename}")
 def download_captured_video(filename: str):
     fp = os.path.join(CACHE_DIR, os.path.basename(filename))
-    if not os.path.isfile(fp):
+    if not os.path.isfile(fp) or not filename.lower().endswith((".jpg", ".mp4", ".avi", ".mov", ".mkv")):
         raise HTTPException(404, "找不到已采集的视频文件")
-    return FileResponse(fp, media_type="video/mp4", filename=os.path.basename(filename))
+    if filename.lower().endswith(".jpg"):
+        return FileResponse(fp, media_type="image/jpeg")
+    return FileResponse(fp, filename=os.path.basename(filename))
 
 
 @app.post("/api/captured/push_to_hub")
@@ -510,7 +527,8 @@ def push_captured_video_to_hub(req: PushCapturedReq):
     else:
         with st.lock:
             cap_info = dict(st.last_captured_video) if st.last_captured_video else None
-    if not cap_info or not os.path.isfile(cap_info["filepath"]):
+    if (not cap_info or not os.path.isfile(cap_info["filepath"])
+            or not cap_info["filename"].lower().endswith((".mp4", ".avi", ".mov", ".mkv"))):
         raise HTTPException(400, f"{st.station_id} 尚未采集样板视频")
 
     try:
@@ -529,7 +547,7 @@ def push_captured_video_to_hub(req: PushCapturedReq):
             raise HTTPException(resp.status_code, f"上传中枢失败: {resp.text}")
         data = resp.json()
         vid_id = data.get("video_id")
-        hub_url = f"http://localhost:8088/?action=build_video&model={quote(code)}&video_id={vid_id}"
+        hub_url = f"{HUB_URL}/?action=build_video&model={quote(code)}&video_id={vid_id}"
         return {
             "ok": True,
             "video_id": vid_id,
@@ -651,21 +669,21 @@ async def ws_capture_video(ws: WebSocket):
 def push_fp_video_to_hub(req: PushFpReq):
     """Push an NG inspection's actual test video + metadata back to Vision Hub for AI tuning."""
     st = get_station(req.station_id)
-    info = None
-    if req.local_id:
-        with RECORDS_LOCK:
-            for r in LOCAL_RECORDS:
-                if r["local_id"] == req.local_id:
-                    info = dict(r)
-                    break
-    if info is None:
-        with st.lock:
-            info = dict(st.last_run_info) if st.last_run_info else None
-    if not info:
-        raise HTTPException(400, f"{st.station_id} 暂无可反推的检测记录")
+    if not req.local_id:
+        raise HTTPException(400, "请选择具体的检测记录")
+    matches = records.list(station_id=st.station_id, local_id=req.local_id, limit=1)
+    if not matches or matches[0]["overall"] != "NG":
+        raise HTTPException(400, "找不到当前工位对应的 NG 检测记录")
+    info = matches[0]
+    if not info["hub_reported"]:
+        raise HTTPException(409, "记录正在同步，完成后请再提交")
+    if info["fp_pushed"]:
+        raise HTTPException(409, "该条记录已经送审")
     vpath = info.get("video_path", "")
     if not vpath or not os.path.isfile(vpath):
         raise HTTPException(400, "找不到本次检测对应的视频文件")
+    if info.get("video_mtime_ns") and info["video_mtime_ns"] != os.stat(vpath).st_mtime_ns:
+        raise HTTPException(409, "视频已更改，无法作为该次检测的原始证据")
 
     try:
         with open(vpath, "rb") as f:
@@ -684,12 +702,9 @@ def push_fp_video_to_hub(req: PushFpReq):
         if not resp.ok:
             raise HTTPException(resp.status_code, f"中枢接收失败: {resp.text}")
         data = resp.json()
-        with RECORDS_LOCK:
-            for r in LOCAL_RECORDS:
-                if (req.local_id and r["local_id"] == req.local_id) or (info.get("sn") and r["sn"] == info.get("sn")):
-                    r["fp_pushed"] = True
+        records.mark_sent(info["local_id"])
         hub_url = (
-            f"http://localhost:8088/?view=workbench"
+            f"{HUB_URL}/?view=workbench"
             f"&model={quote(info['model_code'])}"
             f"&result_id={info.get('result_id') or ''}"
             f"&fp_video_id={data.get('video_id') or ''}"
@@ -708,6 +723,7 @@ def push_fp_video_to_hub(req: PushFpReq):
 
 
 def _report_final_to_hub(st: StationState, pack: dict, res: dict, sn: str, video_path: str = ""):
+    pm.apply_defect_hook(pack, res)
     _, ov_buf = cv2.imencode(".jpg", res["overview_bgr"], [cv2.IMWRITE_JPEG_QUALITY, 86])
     ov_b64 = base64.b64encode(ov_buf.tobytes()).decode("ascii")
 
@@ -720,9 +736,13 @@ def _report_final_to_hub(st: StationState, pack: dict, res: dict, sn: str, video
             "jpg_b64": base64.b64encode(cb.tobytes()).decode("ascii"),
         })
 
-    sn_val = sn.strip() or f"SN-{st.station_id[-2:]}-{datetime.datetime.now().strftime('%H%M%S')}"
+    local_id = uuid.uuid4().hex
+    sn_val = sn.strip() or f"SN-{st.station_id[-2:]}-{local_id[:12].upper()}"
     m = pack["manifest"]
     payload = {
+        "inspection_id": local_id,
+        "captured_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "required_steps": len(pack["steps"]),
         "station_id": st.station_id,
         "sn": sn_val,
         "model_code": m["model_code"],
@@ -737,79 +757,23 @@ def _report_final_to_hub(st: StationState, pack: dict, res: dict, sn: str, video
         "overview_jpg_b64": ov_b64,
         "ng_cards_b64": cards_b64,
     }
-    hub_ok = False
-    result_id = None
-    try:
-        r = requests.post(f"{HUB_URL}/api/results/report", json=payload, timeout=5)
-        hub_ok = r.ok
-        if r.ok:
-            result_id = r.json().get("result_id")
-    except Exception:
-        hub_ok = False
-
-    local_id = f"LOC-{int(time.time()*1000)}"
-    ov_name = f"OV_{st.station_id}_{int(time.time()*1000)}.jpg"
-    cv2.imwrite(os.path.join(CACHE_DIR, ov_name), res["overview_bgr"], [cv2.IMWRITE_JPEG_QUALITY, 84])
-
+    ov_name = f"OV_{local_id}.jpg"
+    with open(os.path.join(CACHE_DIR, ov_name), "wb") as output:
+        output.write(ov_buf.tobytes())
+    metadata = {key: value for key, value in payload.items() if key not in ("overview_jpg_b64", "ng_cards_b64")}
+    record = dict(metadata, local_id=local_id,
+                  created_at=payload["captured_at"],
+                  overview_url=f"/api/captured/{ov_name}", video_path=video_path,
+                  can_push_fp=bool(video_path and os.path.isfile(video_path)))
+    if record["can_push_fp"]:
+        record["video_mtime_ns"] = os.stat(video_path).st_mtime_ns
+    records.save(record, payload)
     with st.lock:
         st.total_run += 1
-        if res["overall"] == "PASS":
-            st.pass_run += 1
-        st.last_run_info = {
-            "local_id": local_id,
-            "station_id": st.station_id,
-            "result_id": result_id,
-            "sn": sn_val,
-            "model_code": m["model_code"],
-            "pack_version": m["version"],
-            "overall": res["overall"],
-            "ng_count": res["ng_count"],
-            "defects": res["defects"],
-            "video_path": video_path,
-        }
-
-    with RECORDS_LOCK:
-        LOCAL_RECORDS.insert(0, {
-            "local_id": local_id,
-            "created_at": datetime.datetime.now().strftime("%m-%d %H:%M:%S"),
-            "station_id": st.station_id,
-            "result_id": result_id,
-            "sn": sn_val,
-            "model_code": m["model_code"],
-            "pack_version": m["version"],
-            "overall": res["overall"],
-            "ng_count": res["ng_count"],
-            "checked_steps": res["checked_steps"],
-            "angle_deg": res["angle_deg"],
-            "ecc": res["ecc"],
-            "defects": res["defects"][:5],
-            "overview_url": f"/api/captured/{ov_name}",
-            "video_path": video_path,
-            "can_push_fp": bool(video_path and os.path.isfile(video_path)),
-            "hub_reported": hub_ok,
-            "fp_pushed": False,
-        })
-        del LOCAL_RECORDS[120:]
-
-    return {
-        "type": "final",
-        "station_id": st.station_id,
-        "result_id": result_id,
-        "sn": sn_val,
-        "model_code": m["model_code"],
-        "pack_version": m["version"],
-        "overall": res["overall"],
-        "ng_count": res["ng_count"],
-        "checked_steps": res["checked_steps"],
-        "ecc": res["ecc"],
-        "angle_deg": res["angle_deg"],
-        "total_ms": res["total_ms"],
-        "defects": res["defects"],
-        "overview_jpg_b64": ov_b64,
-        "ng_cards_b64": cards_b64,
-        "hub_reported": hub_ok,
-        "can_push_fp": bool(video_path and os.path.isfile(video_path)),
-    }
+        st.pass_run += int(res["overall"] == "PASS")
+        st.incomplete_run += int(res["overall"] == "INCOMPLETE")
+    return dict(payload, type="final", local_id=local_id, result_id=None, hub_reported=False,
+                can_push_fp=record["can_push_fp"])
 
 
 def _apply_tilt(raw: np.ndarray) -> np.ndarray:
@@ -901,7 +865,7 @@ async def ws_hikvision_stream(ws: WebSocket):
         send_every = max(1, int(round(fps / 18.0)))
         idx = 0
         frm = first_frame
-        rec_path = os.path.join(CACHE_DIR, f"rec_{st.station_id}_{int(time.time())}.mp4")
+        rec_path = os.path.join(CACHE_DIR, f"rec_{st.station_id}_{uuid.uuid4().hex}.mp4")
         rh, rw = first_frame.shape[:2]
         writer = cv2.VideoWriter(rec_path, cv2.VideoWriter_fourcc(*"mp4v"), max(10.0, min(60.0, fps)), (rw, rh))
 
@@ -944,7 +908,7 @@ async def ws_hikvision_stream(ws: WebSocket):
             writer.release()
         reader.release()
         reader = None
-        final_res = await asyncio.to_thread(session.finalize)
+        final_res = await asyncio.to_thread(session.finalize, interrupted=stop_requested or frm is None)
         final_msg = await asyncio.to_thread(_report_final_to_hub, st, pack, final_res, sn, rec_path)
         await ws.send_json(final_msg)
     except WebSocketDisconnect:
@@ -979,7 +943,7 @@ async def ws_stream_video(ws: WebSocket):
             return
 
         vpath = os.path.join(DESKTOP_DIR if source_type == "desktop" else CACHE_DIR, filename)
-        if not os.path.isfile(vpath):
+        if not os.path.isfile(vpath) or not filename.lower().endswith((".mp4", ".avi", ".mov", ".mkv")):
             await ws.send_json({"type": "error", "msg": f"找不到视频文件: {filename}"})
             return
 
@@ -1042,7 +1006,7 @@ async def ws_stream_video(ws: WebSocket):
                 await asyncio.sleep(min(wait_s, 0.06))
 
         cap.release()
-        final_res = await asyncio.to_thread(session.finalize)
+        final_res = await asyncio.to_thread(session.finalize, interrupted=stop_requested or idx < total_frames)
         final_msg = await asyncio.to_thread(_report_final_to_hub, st, pack, final_res, sn, vpath)
         await ws.send_json(final_msg)
     except WebSocketDisconnect:
@@ -1110,7 +1074,7 @@ async def ws_live_camera(ws: WebSocket):
                     session = None
 
             elif mtype == "stop" and session is not None:
-                final_res = await asyncio.to_thread(session.finalize)
+                final_res = await asyncio.to_thread(session.finalize, interrupted=True)
                 final_msg = await asyncio.to_thread(_report_final_to_hub, st, pack, final_res, sn)
                 await ws.send_json(final_msg)
                 session = None

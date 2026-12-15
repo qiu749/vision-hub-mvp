@@ -59,6 +59,15 @@ def init_db():
             created_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS pack_validations (
+            pack_digest TEXT NOT NULL,
+            model_code TEXT NOT NULL,
+            sample_digest TEXT NOT NULL,
+            policy TEXT NOT NULL,
+            checked_at TEXT NOT NULL,
+            PRIMARY KEY (pack_digest, model_code, sample_digest, policy)
+        );
+
         CREATE TABLE IF NOT EXISTS stations (
             station_id TEXT PRIMARY KEY,
             station_name TEXT NOT NULL,
@@ -146,5 +155,14 @@ def init_db():
         );
         """
     )
+    columns = {r["name"] for r in conn.execute("PRAGMA table_info(results)")}
+    if "inspection_id" not in columns:
+        conn.execute("ALTER TABLE results ADD COLUMN inspection_id TEXT")
+    if "required_steps" not in columns:
+        conn.execute("ALTER TABLE results ADD COLUMN required_steps INTEGER")
+    if "fp_video_id" not in columns:
+        conn.execute("ALTER TABLE results ADD COLUMN fp_video_id INTEGER")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_inspection_id ON results(inspection_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_result_time ON results(created_at DESC, id DESC)")
     conn.commit()
     conn.close()

@@ -1,0 +1,276 @@
+<div id="vh-inspect" lang="zh-CN" aria-label="Vision Hub 双工位质检">
+  <div class="vh-head">
+    <div class="vh-logo">
+      <svg width="27" height="27" viewBox="0 0 28 28" aria-hidden="true"><path d="M2 10V3h7m10 0h7v7m0 8v7h-7m-10 0H2v-7" fill="none" stroke="currentColor" stroke-width="2.5"/><path d="M7 9h4l3 7 3-7h4l-5 11h-4z" fill="currentColor"/></svg>
+      Vision Hub
+    </div>
+    <nav aria-label="工作区"><button data-go="line">产线检测</button><button data-go="review">工程复核</button></nav>
+    <span class="vh-demo">模拟数据</span>
+  </div>
+  <div id="vh-body"></div>
+  <div class="vh-foot"><span id="vh-trace"></span><button data-go="restart">重新演示</button></div>
+  <span id="vh-announce" aria-live="polite"></span>
+</div>
+<style>
+#vh-inspect {
+  color-scheme: light dark;
+  --paper:light-dark(#f2f4f7,#101419); --panel:light-dark(#fff,#191e26);
+  --ink:light-dark(#121c2a,#f0f4fa); --sub:light-dark(#526175,#a5b1c2);
+  --edge:light-dark(#dce2e9,#303947); --blue:light-dark(#1555cc,#83afff);
+  --bad:light-dark(#c32e2c,#ff8176); --warn:light-dark(#925308,#ffc575);
+  --good:light-dark(#00795f,#54dab9); --cta:light-dark(#175be0,#2464d8);
+  --pad:18px; container-type:inline-size; font: 14px/1.48 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+  font-variant-numeric:tabular-nums; color:var(--ink); border:1px solid var(--edge); border-radius:14px;
+  background:var(--paper); overflow:hidden; text-align:left
+}
+#vh-inspect * {box-sizing:border-box}
+#vh-inspect button {font:inherit; color:inherit; background:transparent; border:0; margin:0; padding:0; cursor:pointer; border-radius:7px; transition:background .12s ease,color .12s ease}
+#vh-inspect button:hover:not(:disabled){background:color-mix(in srgb,var(--sub) 11%,transparent)}
+#vh-inspect button:active:not(:disabled){transform:translateY(1px)}
+#vh-inspect button:focus-visible{outline:2px solid var(--blue);outline-offset:1px}
+#vh-inspect button:disabled{cursor:default}
+#vh-inspect .vh-head,#vh-inspect .vh-foot,#vh-inspect .vh-row,#vh-inspect .vh-logo,#vh-inspect nav,#vh-inspect .vh-seg{display:flex;align-items:center;gap:10px}
+#vh-inspect .vh-head{padding:0 var(--pad);background:var(--panel);border-bottom:1px solid var(--edge);gap:26px;flex-wrap:wrap}
+#vh-inspect .vh-logo{font-size:17px;letter-spacing:-.6px;font-weight:700;gap:8px}
+#vh-inspect .vh-logo svg{color:var(--blue)}
+#vh-inspect nav{gap:16px}
+#vh-inspect nav button{padding:16px 3px;color:var(--sub);border-radius:0;border-bottom:2px solid transparent;font-weight:500}
+#vh-inspect nav button[aria-pressed=true]{border-color:var(--blue);color:var(--blue);font-weight:650}
+#vh-inspect .vh-demo{font-size:11px;color:var(--sub);border:1px solid var(--edge);padding:2px 7px;border-radius:5px}
+#vh-inspect .vh-foot{padding:0 var(--pad) 9px;justify-content:space-between;color:var(--sub);font-size:12px}
+#vh-inspect .vh-foot button{padding:5px;white-space:nowrap}
+#vh-inspect #vh-body{padding:var(--pad) var(--pad) 10px}
+#vh-inspect .vh-row{justify-content:space-between;flex-wrap:wrap}
+#vh-inspect .vh-stations{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:14px}
+#vh-inspect .vh-stations button{display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:var(--panel);padding:12px 15px;border:1px solid var(--edge);border-radius:10px;text-align:left}
+#vh-inspect .vh-stations button[aria-pressed=true]{border-color:var(--blue);box-shadow:inset 0 0 0 .5px var(--blue)}
+#vh-inspect .vh-stations strong{font-size:15px}
+#vh-inspect .vh-stations small{margin-right:auto}
+#vh-inspect small,#vh-inspect .vh-mini{font-size:12px;color:var(--sub)}
+#vh-inspect .red{color:var(--bad)} #vh-inspect .gold{color:var(--warn)} #vh-inspect .green{color:var(--good)} #vh-inspect .blue{color:var(--blue)}
+#vh-inspect .vh-pill{font-size:12px;display:inline-flex;align-items:center;gap:6px;font-weight:600;padding:4px 8px;border-radius:6px;background:color-mix(in srgb,currentColor 9%,transparent)}
+#vh-inspect .vh-pill:before{content:"";width:6px;height:6px;background:currentColor;border-radius:50%}
+#vh-inspect .vh-grid{display:grid;grid-template-columns:minmax(0,1.95fr) minmax(275px,1fr);gap:14px}
+#vh-inspect .vh-view,#vh-inspect .vh-side{background:var(--panel);border:1px solid var(--edge);border-radius:11px;overflow:hidden;display:flex;flex-direction:column;min-width:0}
+#vh-inspect .vh-bar{padding:12px 14px;gap:8px}
+#vh-inspect .vh-seg{padding:3px;background:var(--paper);border-radius:8px;gap:2px}
+#vh-inspect .vh-seg button{font-size:12px;padding:5px 10px;font-weight:500;color:var(--sub)}
+#vh-inspect .vh-seg button[aria-pressed=true]{background:var(--panel);box-shadow:0 1px 4px #0002;color:var(--ink)}
+#vh-inspect .vh-screen{position:relative;display:grid;place-items:center;flex:1;min-height:200px;overflow:hidden;color:#d6e1ef;background-color:#090f16;background-image:radial-gradient(#2a3540 .7px,transparent .8px);background-size:15px 15px}
+#vh-inspect .vh-screen svg{display:block;width:100%}
+#vh-inspect .vh-screen>span{position:absolute;font:11px ui-monospace,monospace;letter-spacing:.3px}
+#vh-inspect .vh-tl{top:12px;left:14px}
+#vh-inspect .vh-br{bottom:12px;right:14px}
+#vh-inspect .vh-btm{padding:12px 14px 15px}
+#vh-inspect .vh-btm .vh-row{margin-bottom:8px;font-size:12px}
+#vh-inspect .vh-btm .vh-row button{font-weight:600;padding:3px 4px}
+#vh-inspect .vh-steps{display:grid;grid-template-columns:repeat(12,1fr);gap:4px}
+#vh-inspect .vh-steps button{font-size:12px;font-weight:550;padding:9px 0;background:var(--paper);color:var(--sub);border-radius:5px}
+#vh-inspect .vh-steps button:disabled{opacity:.65;background:transparent;border:1px dashed var(--edge)}
+#vh-inspect .vh-steps button.fault{background:color-mix(in srgb,var(--bad) 11%,var(--panel));color:var(--bad)}
+#vh-inspect .vh-steps button[aria-pressed=true]{background:var(--blue);color:var(--panel)}
+#vh-inspect .vh-steps button.fault[aria-pressed=true]{background:var(--bad);color:var(--panel)}
+#vh-inspect .vh-side{padding:var(--pad);gap:13px}
+#vh-inspect .vh-title{font-size:23px;font-weight:650;letter-spacing:-.6px;line-height:1.32}
+#vh-inspect .vh-desc{font-size:13px;color:var(--sub);line-height:1.7;margin-top:5px}
+#vh-inspect .vh-proof{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+#vh-inspect .vh-proof svg{display:block;width:100%;height:80px;background:#0a131c;border-radius:7px;margin-bottom:5px}
+#vh-inspect .vh-proof>div{font-size:12px;color:var(--sub);text-align:center}
+#vh-inspect .vh-tip{border-top:1px solid var(--edge);padding-top:12px;font-size:13px;line-height:1.6}
+#vh-inspect .vh-tip b{font-weight:600;display:block;margin-bottom:4px;font-size:12px;color:var(--blue)}
+#vh-inspect .vh-actions{margin-top:auto;display:flex;gap:8px;flex-wrap:wrap}
+#vh-inspect .vh-actions button{flex:1;min-height:42px;border:1px solid var(--edge);font-weight:550;font-size:13px;padding:7px 9px;white-space:nowrap}
+#vh-inspect .vh-actions .vh-main{flex-basis:100%;font-size:15px;min-height:48px;color:#fff;background:var(--cta);border:0}
+#vh-inspect .vh-actions .vh-main:hover{background:#144db9}
+#vh-inspect .vh-review{padding:var(--pad)}
+#vh-inspect .vh-review .vh-title{margin:14px 0 4px;font-size:21px}
+#vh-inspect .vh-test{display:grid;grid-template-columns:1.5fr 1fr 1fr;align-items:center;gap:6px;padding:13px 0;border-bottom:1px solid var(--edge);font-size:13px}
+#vh-inspect .vh-test>*:not(:first-child){text-align:right}
+#vh-inspect .vh-test.vh-label{color:var(--sub);font-size:12px;margin-top:8px}
+#vh-inspect .vh-evidence{display:flex;align-items:center;gap:13px;padding-top:16px;font-size:13px}
+#vh-inspect .vh-evidence svg{width:74px;height:72px;background:#0a131c;border-radius:7px;flex-shrink:0}
+#vh-announce{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+@container (max-width:740px){
+  #vh-inspect #vh-body,#vh-inspect .vh-head,#vh-inspect .vh-foot{--pad:12px}
+  #vh-inspect .vh-grid{grid-template-columns:1fr}
+  #vh-inspect .vh-stations button{gap:6px;padding:10px}
+  #vh-inspect .vh-stations small{display:none}
+  #vh-inspect .vh-screen svg{max-width:540px}
+  #vh-inspect .vh-side{display:grid;grid-template-columns:1fr 1fr;align-items:center}
+  #vh-inspect .vh-side>.vh-row,#vh-inspect .vh-side>.vh-actions,#vh-inspect .vh-side>.vh-tip{grid-column:1/-1}
+  #vh-inspect .vh-head{gap:15px}
+}
+@container (max-width:515px){
+  #vh-inspect .vh-head{padding-top:12px;gap:0 15px}
+  #vh-inspect nav{order:3;width:100%}
+  #vh-inspect nav button{padding:12px 2px}
+  #vh-inspect .vh-stations{gap:8px;margin-bottom:10px}
+  #vh-inspect .vh-stations button{flex-direction:column;align-items:flex-start}
+  #vh-inspect .vh-side{display:flex;align-items:stretch}
+  #vh-inspect .vh-steps{grid-template-columns:repeat(6,1fr)}
+  #vh-inspect .vh-title{font-size:21px}
+  #vh-inspect .vh-screen{min-height:182px}
+  #vh-inspect .vh-seg button{padding:6px 8px}
+  #vh-inspect .vh-test{font-size:12px}
+}
+@media(pointer:coarse){#vh-inspect button{min-height:44px} #vh-inspect .vh-steps{grid-template-columns:repeat(6,1fr)}}
+@media(prefers-reduced-motion:reduce){#vh-inspect button{transition:none}}
+</style>
+<script>
+(()=>{
+const root=document.getElementById('vh-inspect'), body=root.querySelector('#vh-body');
+const initial={page:'line',station:1,step:8,mode:'diff',repeated:false,resolution:'',complete:false,trial:0};
+let s={...initial};
+const design={spacing:18, highlight:'#175be0'};
+const two=n=>String(n).padStart(2,'0');
+const pill=(tone,label)=>`<span class="vh-pill ${tone}">${label}</span>`;
+const action=(id,label,major=false)=>`<button data-go="${id}" class="${major?'vh-main':''}">${label}</button>`;
+const choice=(id,label,on,cls='')=>`<button data-go="${id}" aria-pressed="${on}" class="${cls}">${label}</button>`;
+const paths=['M7 0H45L50 5 45 10H7L2 5Z','M47 12L52 7 57 12V43L52 48 47 43Z','M47 55L52 50 57 55V86L52 91 47 86Z','M7 88H45L50 93 45 98H7L2 93Z','M-5 55L0 50 5 55V86L0 91-5 86Z','M-5 12L0 7 5 12V43L0 48-5 43Z','M8 44H44L49 49 44 54H8L3 49Z'];
+function digit(x,y,segments,missing,mark,glow){
+ return `<g transform="translate(${x} ${y}) skewX(-4)">${paths.map((d,i)=>{
+    const gap=i===6&&missing, lit=segments.includes(String(i))&&!gap;
+    return `<path d="${d}" fill="${lit?'#aaf8ff':gap&&mark?'#7e282b':'#162833'}" ${lit?'filter="url(#'+glow+')"':''} />`;
+  }).join('')}</g>`;
+}
+function light(id){
+ return `<filter id="${id}" x="-90%" y="-120%" width="280%" height="340%" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="3.3" result="blur"/><feFlood flood-color="#00cdff"/><feComposite in2="blur" operator="in"/><feMerge><feMergeNode/><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter>`;
+}
+function crop(id,miss){
+ return `<svg viewBox="0 0 112 110" role="img" aria-label="${miss?'中段未亮':'全亮'}"><defs>${light(id)}</defs>${digit(33,6,'0123456',miss,false,id)}</svg>`;
+}
+const repeat=(n,fn)=>Array.from({length:n},(_,i)=>fn(i)).join('');
+function board(){
+ const missing=s.station===1&&s.step===8&&s.mode!=='ref',mark=missing&&s.mode==='diff';
+ const pattern=['0123456','0','1','2','3','4','5','0123456','6','1234','056','0123456'][s.step-1];
+ return `<svg viewBox="0 0 620 284" role="img" aria-label="第${s.step}步，${missing?'最右数字中段未亮':'灯位符合该步标准'}">
+ <defs>
+  ${light('vh-glow')}
+  <linearGradient id="vh-pcb" x2=".8" y2="1"><stop stop-color="#225956"/><stop offset=".6" stop-color="#123f3e"/><stop offset="1" stop-color="#0e302f"/></linearGradient>
+  <linearGradient id="vh-glass" x2=".4" y2="1"><stop stop-color="#152632"/><stop offset=".35" stop-color="#08141e"/><stop offset="1" stop-color="#050c15"/></linearGradient>
+  <linearGradient id="vh-silver"><stop stop-color="#768789"/><stop offset=".48" stop-color="#d5dcd5"/><stop offset="1" stop-color="#556160"/></linearGradient>
+ </defs>
+ <rect x="45" y="50" width="530" height="195" rx="14" fill="#0007"/>
+ <rect x="45" y="44" width="530" height="195" rx="14" fill="url(#vh-pcb)" stroke="#467976" stroke-width="2"/>
+ <g fill="none" stroke="#41817a" stroke-width="1.2" opacity=".7">
+ ${repeat(6,i=>`<path d="M${86+i*5} 162V${90+i*5}l${35+i*3} -35h${160-i*10}l18 18M${493+i*6} 120v${66+i*5}l-18 18H${297+i*10}"/>`)}
+ ${repeat(12,i=>`<path d="M${145+27*i} 178v26l-17 17h-6"/>`)}
+ </g>
+ ${[65,555].map(x=>[64,219].map(y=>`<circle cx="${x}" cy="${y}" r="9.8" fill="#b7ac7b"/><circle cx="${x}" cy="${y}" r="6.4" fill="#081019" stroke="#536364" stroke-width="2"/>`).join('')).join('')}
+ ${repeat(17,i=>`<rect x="${183+i*15}" y="62" width="6" height="160" rx="2" fill="url(#vh-silver)"/>`)}
+ ${repeat(8,i=>`<g transform="translate(515 ${86+i*14})"><rect width="20" height="7" rx="1" fill="url(#vh-silver)"/><rect x="5" width="10" height="7" fill="#151e24"/><circle cx="29" cy="3" r="2.4" fill="#c7a865"/></g>`)}
+ ${repeat(6,i=>`<rect x="70" y="${89+i*18}" width="22" height="11" fill="#c8cabf"/><rect x="74" y="${91+i*18}" width="14" height="7" fill="#82704e"/>`)}
+ <rect x="116" y="69" width="377" height="149" rx="9" fill="#060c11" stroke="#64716e" stroke-width="2"/>
+ <rect x="121" y="73" width="367" height="137" rx="6" fill="url(#vh-glass)" stroke="#30404b"/>
+ <path d="M121 75H390L121 127Z" fill="#fff" opacity=".025"/>
+ ${[155,233,330,408].map((x,i)=>digit(x,93,pattern,missing&&i===3,mark,'vh-glow')).join('')}
+ <g fill="${s.step===8||s.step===1?'#aaf8ff':'#20313c'}"><circle cx="303" cy="121" r="5"/><circle cx="303" cy="163" r="5"/></g>
+ <g font-family="monospace" font-size="10" fill="#abcbc1"><text x="95" y="61">VH · D4</text><text x="451" y="61">REV 2.1</text><text x="87" y="229">J1</text></g>
+ ${mark?`<rect x="398" y="128" width="65" height="28" rx="4" fill="none" stroke="#ff766a" stroke-width="2.5"/><path d="M463 142h18l30-33h52" fill="none" stroke="#ff776c" stroke-width="2"/><rect x="503" y="81" width="68" height="29" rx="4" fill="#bc342f"/><text x="537" y="101" text-anchor="middle" font-size="16" fill="#fff" font-weight="600">缺段</text>`:''}
+ </svg>`;
+}
+function status(id){
+ if(id===2)return s.complete?pill('green','PASS · 通过'):pill('gold','未检完');
+ if(s.resolution==='sent')return pill('gold','待复核');
+ if(s.resolution==='held')return pill('red','已隔离');
+ return pill('red','NG · 缺段');
+}
+function sidebar(){
+ let top,desc,evidence,tip,actions;
+ if(s.station===1){
+  top='右侧数码管缺段';
+  desc='第 08 步应全亮，最右一位的中段未亮。';
+  evidence=`<div class="vh-proof"><div>${crop('vh-a',false)}标准 · 08</div><div>${crop('vh-b',true)}实拍 · 08</div></div>`;
+  tip=s.repeated?'复测仍在相同位置缺段。建议隔离本件，转交维修。':'先确认板件放平，再复测一次。复测沿用当前 SN。';
+  actions=s.repeated?action('hold','确认隔离',true)+action('send','疑似误判'):action('again','复测本件',true)+action('hold','确认隔离')+action('send','疑似误判');
+  if(s.resolution){
+   const sent=s.resolution==='sent';
+   tip=sent?'已提交原始片段、步骤对比和版本信息。保留 NG 初判，等待工程师复核。':'已记录隔离，保留本件检测证据。请将实物放入不良品区。';
+   actions=action(sent?'review':'s2',sent?'查看复核任务':'查看 02 工位',true)+action('undo',sent?'撤回送审':'撤销隔离记录');
+  }
+ } else if(!s.complete){
+   top='还差 3 步';desc='第 09 步后视频中断，第 10–12 步没有画面。当前无法确认整件合格。';
+   evidence=`<div class="vh-proof"><div>${pill('green','已采集 9 步')}</div><div>${pill('gold','缺少 3 步')}</div></div>`;
+   tip='相机已恢复连接。请保持板件就位，重新触发完整灯序。';
+   actions=action('capture','重新采集本件',true);
+ } else {
+   top='全部 12 步通过';desc='重新采集完整，亮区、灯序和颜色均符合标准。';
+   evidence=`<div class="vh-proof"><div>${crop('vh-c',false)}标准 · 12</div><div>${crop('vh-d',false)}实拍 · 12</div></div>`;
+   tip='本件可放行。首次中断已保留，复测不重复计件。';
+   actions=action('s1','查看 01 工位',true);
+ }
+ return `<div class="vh-side"><div class="vh-row">${status(s.station)}<small>${(s.station===1?s.repeated:s.complete)?'复测 · 第 2 次':'初检'}</small></div><div><div class="vh-title">${top}</div><div class="vh-desc">${desc}</div></div>${evidence}<div class="vh-tip"><b>Vision Agent</b>${tip}</div><div class="vh-actions">${actions}</div></div>`;
+}
+function line(){
+ const id=s.station, count=id===2&&!s.complete?9:12;
+ return `<div class="vh-stations">${[1,2].map(n=>choice('s'+n,`<strong>工位 0${n}</strong><small>SN 8240${n}</small>${status(n)}`,id===n)).join('')}</div>
+ <div class="vh-grid"><div class="vh-view">
+ <div class="vh-bar vh-row"><strong>SN 8240${id}</strong><div class="vh-seg">${[['raw','实拍'],['ref','标准'],['diff','差异']].map(([k,v])=>choice(k,v,k===s.mode)).join('')}</div></div>
+ <div class="vh-screen">${board()}<span class="vh-tl">CAM 0${id}　/　${s.mode==='ref'?'标准样板':'检测回放'}</span><span class="vh-br">STEP ${two(s.step)} / 12</span></div>
+ <div class="vh-btm"><div class="vh-row"><span>已采集 <b>${count} / 12</b> 步</span>${id===1?`<button class="red" data-go="focus">定位缺段 · 08</button>`:count===9?'<span class="gold">10–12 未采集</span>':'<span class="green">完整周期</span>'}</div>
+ <div class="vh-steps">${repeat(12,i=>i<count?choice('step'+(i+1),two(i+1),s.step===i+1,id===1&&i===7?'fault':''):`<button disabled>${two(i+1)}</button>`)}</div></div></div>${sidebar()}</div>`;
+}
+function review(){
+ const sent=s.resolution==='sent',strict=s.trial>0;
+ const rows=[['良品误报','6 / 80',strict?'2 / 80':'1 / 80'],['缺段漏检','0 / 24',strict?'0 / 24':'1 / 24'],['串亮漏检','0 / 16','0 / 16'],['合成挑战通过','7 / 7','7 / 7']];
+ return `<div class="vh-grid"><div class="vh-view vh-review">
+ <div class="vh-row">${pill('blue','历史样本复测')}<small>D4-LED · 工位 01</small></div>
+ <div class="vh-title">右位缺段 · 误报复核</div>
+ <div class="vh-desc">已复核样本 120 件，另有 7 项合成测试。${sent?'新送审的 SN 82401 尚未标注，不计入测试。':''}</div>
+ <div class="vh-test vh-label"><span>复测项目</span><span>现网 v2.4</span><span>候选 ${strict?'B':'A'}</span></div>
+ ${rows.map((r,i)=>`<div class="vh-test"><span>${r[0]}</span><span>${r[1]}</span><strong class="${i===1&&!strict?'red':'green'}">${r[2]}</strong></div>`).join('')}
+ <div class="vh-evidence">${crop('vh-e',true)}<div><strong>已确认缺段 · SN 82116</strong><div class="vh-desc">第 08 步，右位中段未亮。候选 ${strict?'B 正确拦截。':'A 却判为通过。'}</div></div></div>
+ </div><div class="vh-side">
+ <div class="vh-row">${strict?pill('green','本组回归通过'):pill('red','禁止发布')}<small>提案 #37</small></div>
+ <div><div class="vh-title">${strict?s.trial===2?'仅在后台对比':'可进入并行验证':'漏掉 1 件真缺陷'}</div>
+ <div class="vh-desc">${strict?'保留缺段阈值，仅修正局部对齐。现有样本少误报 4 件，未发现新增漏检。':'全局放宽缺段阈值后，虽然少误报 5 件，却漏掉一件已确认不良品。'}</div></div>
+ <div class="vh-tip"><b>Vision Agent</b>${strict?s.trial===2?'候选 B 只记录与现网的差异。工位 01 仍由 v2.4 判定，分歧需人工复核。':'先在工位 01 用相同输入对比两版，验证真实产线上的分歧。':'建议保留缺段阈值，改用局部对齐方案 B，在同一组样本上复测。'}</div>
+ <div class="vh-actions">${s.trial===2?action('stop','结束后台对比',true):strict?action('trial','启动并行验证',true)+action('proposal','查看候选 A'):action('test','复测方案 B',true)}${action('s1',sent?'查看送审件 82401':'返回工位 01')}</div>
+ </div></div>`;
+}
+function render(){
+ root.style.setProperty('--pad',design.spacing+'px');
+ root.style.setProperty('--cta',design.highlight);
+ root.querySelectorAll('nav button').forEach(b=>b.setAttribute('aria-pressed',String(s.page===b.dataset.go)));
+ body.innerHTML=s.page==='line'?line():review();
+ root.querySelector('#vh-trace').textContent='D4-LED　·　现网 v2.4'+(s.trial===2?'　·　B 并行验证中':'');
+}
+function restore(saved){
+ const d=saved?.privateContent||saved;
+ if(!d||![1,2].includes(d.station)||!['line','review'].includes(d.page)||!['raw','diff','ref'].includes(d.mode)||!Number.isInteger(d.step)||d.step<1||d.step>12||!['','sent','held'].includes(d.resolution)||![0,1,2].includes(d.trial))return;
+ s={...initial,...d};render();
+}
+root.addEventListener('click',event=>{
+ const btn=event.target.closest('button[data-go]');
+ if(!btn||btn.disabled)return;
+ const key=btn.dataset.go;
+ if(key==='restart')s={...initial};
+ if(key==='line'||key==='review')s.page=key;
+ if(key==='s1'||key==='s2'){s.page='line';s.station=Number(key[1]);s.mode='diff';s.step=s.station===1?8:s.complete?12:9}
+ if(['ref','raw','diff'].includes(key))s.mode=key;
+ if(key.startsWith('step'))s.step=Number(key.slice(4));
+ if(['focus','again','hold','send'].includes(key)){s.step=8;s.mode='diff'}
+ if(key==='capture'){s.step=12;s.complete=true;s.mode='raw'}
+ if(key==='again')s.repeated=true;
+ if(key==='send')s.resolution='sent';
+ if(key==='hold')s.resolution='held';
+ if(key==='undo')s.resolution='';
+ if(key==='test'||key==='stop')s.trial=1;
+ if(key==='trial')s.trial=2;
+ if(key==='proposal')s.trial=0;
+ render();
+ const next=root.querySelector('[data-go="'+key+'"]')||body.querySelector('.vh-main');
+ if(next&&event.detail===0)next.focus({preventScroll:true});
+ root.querySelector('#vh-announce').textContent=body.querySelector('.vh-side .vh-title').textContent+' '+body.querySelector('.vh-tip').textContent;
+ if(window.openai?.setWidgetState)window.openai.setWidgetState({modelContent:{station:s.station,screen:s.page,decision:s.resolution},privateContent:s}).catch(()=>{});
+});
+render();
+restore(window.openai?.widgetState);
+window.addEventListener('openai:set_globals',e=>restore(e.detail?.globals?.widgetState));
+if(globalThis.Tweak){
+ const tweaks=new Tweak({container:root,onChange:render});
+ tweaks.addSlider(design,'spacing',{label:'工作区间距',min:12,max:24,unit:'px'});
+ tweaks.addColorPicker(design,'highlight',{label:'操作按钮',reference:'--cta'});
+}
+})();
+</script>

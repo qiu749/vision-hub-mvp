@@ -16,7 +16,7 @@ import asyncio
 import cv2
 import numpy as np
 
-from hub import db
+from hub import db, release_gate
 from core import vision_engine as ve
 from core import pack_manager as pm
 
@@ -202,7 +202,8 @@ def run_regression_with_evidence(base_pack_id: int, plugin_code: str, video_path
     }
 
 
-def commit_candidate_pack(model_code: str, base_pack_id: int, plugin_code: str, notes: str, push_station_id: str = "") -> dict:
+def commit_candidate_pack(model_code: str, base_pack_id: int, plugin_code: str, notes: str,
+                          push_station_id: str = "", *, proposal=None) -> dict:
     """Validate candidate plugin in sandbox, build new version .zip, publish, and optionally push to station(s)."""
     pm._safe_exec_plugin(plugin_code)
 
@@ -227,14 +228,25 @@ def commit_candidate_pack(model_code: str, base_pack_id: int, plugin_code: str, 
         "steps": loaded["steps"],
         "preview_bgr": preview_bgr,
     }
-    zip_name = f"PKG_{model_code}_{version}_{int(time.time())}.zip"
+    zip_name = f"PKG_{model_code}_{version}_{time.time_ns()}.zip"
     zip_path = os.path.join(db.STORAGE_DIR, "packs", zip_name)
     manifest = pm.build_algorithm_pack_zip(
         model_code, version, tmpl_data, zip_path, custom_plugin_code=plugin_code, notes=notes
     )
-    pm.load_algorithm_pack_zip(zip_path)
+    release_gate.require_pack(zip_path, model_code)
 
     conn = db.get_conn()
+    conn.execute("BEGIN IMMEDIATE")
+    row = conn.execute("SELECT * FROM packs WHERE id=?", (base_pack_id,)).fetchone()
+    if not row or row["status"] != "published" or row["model_code"] != model_code:
+        conn.close()
+        raise ValueError("原版本已过期，请重新验证")
+    if proposal is not None:
+        current = conn.execute("SELECT * FROM ai_proposals WHERE id=?", (proposal["id"],)).fetchone()
+        if (not current or current["status"] != "pending" or current["plugin_code"] != plugin_code
+                or not current["guard_passed"] or json.loads(current["matrix_json"]) != proposal["matrix"]):
+            conn.close()
+            raise ValueError("验证期间提案发生变化，请刷新后重新审核")
     conn.execute("UPDATE packs SET status='archived' WHERE model_code=? AND status='published'", (model_code,))
     cur = conn.execute(
         """INSERT INTO packs (model_code, version, zip_path, preview_path, step_count, lit_thresh, fps, is_nondark, status, source, notes, created_at)
@@ -246,6 +258,11 @@ def commit_candidate_pack(model_code: str, base_pack_id: int, plugin_code: str, 
         ),
     )
     new_pack_id = cur.lastrowid
+    if proposal is not None:
+        conn.execute(
+            "UPDATE ai_proposals SET status='approved', published_pack_id=?, updated_at=? WHERE id=?",
+            (new_pack_id, db.now_str(), proposal["id"]),
+        )
     pushed_list = []
     if push_station_id == "ALL":
         st_rows = conn.execute("SELECT station_id FROM stations").fetchall()
@@ -253,7 +270,9 @@ def commit_candidate_pack(model_code: str, base_pack_id: int, plugin_code: str, 
             conn.execute("UPDATE stations SET target_pack_id=? WHERE station_id=?", (new_pack_id, r["station_id"]))
             pushed_list.append(r["station_id"])
     elif push_station_id and push_station_id != "NONE":
-        conn.execute("UPDATE stations SET target_pack_id=? WHERE station_id=?", (new_pack_id, push_station_id))
+        conn.execute("""INSERT INTO stations(station_id,station_name,target_pack_id) VALUES (?,?,?)
+                        ON CONFLICT(station_id) DO UPDATE SET target_pack_id=excluded.target_pack_id""",
+                     (push_station_id, push_station_id, new_pack_id))
         pushed_list.append(push_station_id)
     conn.commit()
     conn.close()
@@ -388,7 +407,7 @@ SYSTEM_PROMPT = """你是国星光电视觉质检中枢平台的 AI 算法调优
 1. 先调用 tool_get_model_context 查看当前参数、插件代码、样板视频路径和误报详情；
 2. 编写符合安全沙箱规范的 custom_plugin.py（只允许定义 override_params(params) 和 post_filter_defects(defects, context)，禁止 import os/sys/subprocess/requests/open）：
    - 可调参数包括：
-     * disable_color_check (bool): 单色白光板设为 True 关闭色相检查
+     * disable_color_check (bool): 必须为 False，保留色相检测
      * hue_diff_thresh (float): 彩灯色相容差(默认24)
      * edge_dilate_px (int): 边缘膨胀容差像素(默认7, 细线微偏可调至9~11)
      * miss_px_thresh (int): 缺亮最小像素数(默认22)
@@ -438,7 +457,7 @@ async def _run_codex_sdk(
 
     hints = []
     if disable_color:
-        hints.append("单色白光板，关闭颜色/色相检测 (disable_color_check=True, hue_diff_thresh=180.0)")
+        hints.append("保持色相检测，检查曝光和样板白平衡")
     if relax_edge:
         hints.append("无夹具细微偏移，适当放宽 edge_dilate_px / miss_px_thresh / miss_ratio_thresh")
     if anti_glare:
@@ -782,15 +801,15 @@ async def run_streaming_agent_optimization(
     await send_event({"type": "thought", "text": f"[分析] 基础包 {ctx['base_version']}，样板视频 {len(ctx['sample_videos'])} 段"})
 
     fb = (feedback or "").strip()
-    turn_off_color = disable_color or any(k in fb for k in ["单色", "白光", "颜色", "色相", "偏色"])
+    review_color = disable_color or any(k in fb for k in ["单色", "白光", "颜色", "色相", "偏色"])
     do_relax = relax_edge or any(k in fb for k in ["容差", "偏移", "透视", "边缘", "细线", "漏步", "放宽"])
     do_glare = anti_glare or any(k in fb for k in ["反光", "贴膜", "亮区", "串亮", "漏光"])
 
     changes, lines = [], []
-    if turn_off_color:
-        lines.append('    params["disable_color_check"] = True')
-        lines.append('    params["hue_diff_thresh"] = 180.0')
-        changes.append("关闭单色板色相误报检测")
+    if review_color:
+        hue = min(40, int(ctx["params"].get("hue_diff_thresh", 24)) + 4)
+        lines.append(f'    params["hue_diff_thresh"] = {hue}')
+        changes.append(f"保留色检，调整色相容差到 {hue}°")
     if do_relax:
         nd = min(13, int(ctx["params"].get("edge_dilate_px", 7)) + 3)
         nm = min(60, int(ctx["params"].get("miss_px_thresh", 22)) + 15)
@@ -818,7 +837,6 @@ async def run_streaming_agent_optimization(
         + "\n".join(lines) + "\n"
         '    return params\n\n'
         'def post_filter_defects(defects: list, context: dict) -> list:\n'
-        + ('    defects = [d for d in defects if "颜色错误" not in d.get("reason", "")]\n' if turn_off_color else '')
         + '    return defects\n'
     )
     await send_event({"type": "stage", "text": "generate"})
@@ -939,18 +957,21 @@ def run_guard_regression_matrix(
     ]
     conn.close()
 
-    golden_vid = next((v for v in vids if v["video_type"] == "golden" and os.path.isfile(v["filepath"])), None)
-    if not golden_vid:
-        golden_vid = next((v for v in vids if os.path.isfile(v["filepath"])), None)
-    if not golden_vid:
+    golden_vid = next((v for v in vids if v["video_type"] == "golden"), None)
+    if not golden_vid or not os.path.isfile(golden_vid["filepath"]):
         return {"ok": False, "error": f"料号 {model_code} 缺少样板视频，无法执行守护回归"}
 
     fp_vid = None
     if fp_video_id:
         fp_vid = next((v for v in vids if v["id"] == int(fp_video_id) and os.path.isfile(v["filepath"])), None)
+        if not fp_vid:
+            return {"ok": False, "error": "缺少指定反馈样本，请重新采集"}
     if not fp_vid:
         fp_vid = next((v for v in vids if v["video_type"] == "fp_sample" and os.path.isfile(v["filepath"])), None)
 
+    fingerprint = release_gate.report_fingerprint(
+        pack_row["zip_path"], golden_vid["filepath"], plugin_code, fp_vid["filepath"] if fp_vid else None
+    )
     loaded_base = pm.load_algorithm_pack_zip(pack_row["zip_path"])
     before_params = dict(loaded_base["params"])
     after_params = dict(loaded_base["params"])
@@ -1016,7 +1037,7 @@ def run_guard_regression_matrix(
             "group": "良品稳健",
             "label": "标准样板 · 倾斜 +12.5°",
             "expected": "PASS",
-            "before": "PASS",
+            "before": pm.run_pack_inspection(loaded_base, frames, fps, simulate_tilt=True)["overall"],
             "actual": res_tilt["overall"],
             "ng_count": res_tilt["ng_count"],
             "checked_steps": res_tilt["checked_steps"],
@@ -1037,7 +1058,7 @@ def run_guard_regression_matrix(
             "group": "良品稳健",
             "label": "标准样板 · 暗光波动 -14%",
             "expected": "PASS",
-            "before": "PASS",
+            "before": pm.run_pack_inspection(loaded_base, dark_frames, fps)["overall"],
             "actual": res_dark["overall"],
             "ng_count": res_dark["ng_count"],
             "checked_steps": res_dark["checked_steps"],
@@ -1064,14 +1085,14 @@ def run_guard_regression_matrix(
             "group": "防漏检红线",
             "label": f"死灯注入 (Step {sd['step_id']})",
             "expected": "NG",
-            "before": "拦截",
-            "actual": "拦截" if res_dead["overall"] == "NG" else "漏检(PASS)",
+            "before": pm.run_pack_inspection(loaded_base, dead_frames, fps)["overall"],
+            "actual": res_dead["overall"],
             "ng_count": res_dead["ng_count"],
             "checked_steps": res_dead["checked_steps"],
             "angle_deg": res_dead["angle_deg"],
             "ecc": res_dead["ecc"],
             "total_ms": res_dead["total_ms"],
-            "passed": res_dead["overall"] == "NG",
+            "passed": release_gate.detected(res_dead, "dead_led", sd["step_id"]),
             "critical": True,
             "overview_rel": ov_dead,
         }
@@ -1091,14 +1112,14 @@ def run_guard_regression_matrix(
             "group": "防漏检红线",
             "label": f"IC 串亮注入 (Step {sa['step_id']}+{sb['step_id']})",
             "expected": "NG",
-            "before": "拦截",
-            "actual": "拦截" if res_ext["overall"] == "NG" else "漏检(PASS)",
+            "before": pm.run_pack_inspection(loaded_base, ext_frames, fps)["overall"],
+            "actual": res_ext["overall"],
             "ng_count": res_ext["ng_count"],
             "checked_steps": res_ext["checked_steps"],
             "angle_deg": res_ext["angle_deg"],
             "ecc": res_ext["ecc"],
             "total_ms": res_ext["total_ms"],
-            "passed": res_ext["overall"] == "NG",
+            "passed": release_gate.detected(res_ext, "extra_led", sa["step_id"]),
             "critical": True,
             "overview_rel": ov_ext,
         }
@@ -1119,8 +1140,12 @@ def run_guard_regression_matrix(
 
     primary_overview_rel = matrix[0]["overview_rel"] if matrix else ""
 
-    guard_passed = all(c["passed"] for c in matrix if c["critical"])
-    all_passed = all(c["passed"] for c in matrix)
+    for case in matrix:
+        case["fingerprint"] = fingerprint
+    guard_passed = (release_gate.REQUIRED.issubset(c["key"] for c in matrix)
+                    and all(c["passed"] for c in matrix)
+                    and not after_params.get("disable_color_check"))
+    all_passed = guard_passed
     diffs = compute_param_diffs(before_params, after_params)
     clean_after = {k: after_params.get(k) for k in TUNABLE_PARAM_KEYS if k in after_params}
 
@@ -1146,6 +1171,12 @@ def _row_to_proposal(r) -> dict:
     d["after_params"] = json.loads(d.pop("after_params_json") or "{}")
     d["matrix"] = json.loads(d.pop("matrix_json") or "[]")
     d["guard_passed"] = bool(d.get("guard_passed"))
+    if d["status"] == "pending":
+        try:
+            release_gate.require_report(d)
+        except (ValueError, OSError, KeyError, TypeError) as error:
+            d["guard_passed"] = False
+            d["guard_error"] = str(error) if isinstance(error, ValueError) else "样本缺失或报告格式异常，请复测"
     return d
 
 
@@ -1226,6 +1257,8 @@ def retest_proposal_with_overrides(proposal_id: int, overrides: dict, notes: str
     prop = get_proposal(proposal_id)
     if not prop:
         raise ValueError(f"提案 #{proposal_id} 不存在")
+    if prop["status"] != "pending":
+        raise ValueError("仅可复测待审核提案")
     merged = dict(prop["after_params"])
     merged.update(overrides or {})
     plugin_code = build_plugin_from_overrides(prop["model_code"], merged, notes=notes or prop["title"])
@@ -1238,7 +1271,7 @@ def retest_proposal_with_overrides(proposal_id: int, overrides: dict, notes: str
         """UPDATE ai_proposals
            SET plugin_code=?, param_diffs_json=?, after_params_json=?, matrix_json=?,
                guard_passed=?, overview_rel=?, updated_at=?
-           WHERE id=?""",
+           WHERE id=? AND status='pending'""",
         (
             plugin_code,
             json.dumps(mr["param_diffs"], ensure_ascii=False),
@@ -1289,13 +1322,12 @@ def delete_factory_memory(mem_id: int):
     conn.close()
 
 
-def approve_proposal(proposal_id: int, push_station_id: str = "STATION-01", save_memory: bool = True) -> dict:
+def approve_proposal(proposal_id: int, push_station_id: str = "NONE", save_memory: bool = True) -> dict:
     """Human approval gate: publish new pack version, optionally OTA push, and record verified factory memory."""
     prop = get_proposal(proposal_id)
     if not prop:
         raise ValueError(f"提案 #{proposal_id} 不存在")
-    if prop["status"] == "approved":
-        raise ValueError("该提案已发布")
+    release_gate.require_report(prop)
 
     res = commit_candidate_pack(
         model_code=prop["model_code"],
@@ -1303,14 +1335,8 @@ def approve_proposal(proposal_id: int, push_station_id: str = "STATION-01", save
         plugin_code=prop["plugin_code"],
         notes=f"{prop['title']} (AI提案#{proposal_id})",
         push_station_id=push_station_id,
+        proposal=prop,
     )
-    conn = db.get_conn()
-    conn.execute(
-        "UPDATE ai_proposals SET status='approved', published_pack_id=?, updated_at=? WHERE id=?",
-        (res["pack_id"], db.now_str(), proposal_id),
-    )
-    conn.commit()
-    conn.close()
 
     mem_entry = None
     if save_memory and prop.get("param_diffs"):
@@ -1333,11 +1359,17 @@ def generate_proactive_fp_proposal(model_code: str, fp_video_id: int, result_id:
     and saves a ready-to-review Pending Proposal so the engineer sees an actionable card immediately.
     """
     conn = db.get_conn()
-    pack = conn.execute(
-        "SELECT * FROM packs WHERE model_code=? ORDER BY (status='published') DESC, id DESC LIMIT 1",
-        (model_code,),
-    ).fetchone()
     res_row = conn.execute("SELECT * FROM results WHERE id=?", (result_id,)).fetchone() if result_id else None
+    if result_id:
+        pack = conn.execute(
+            "SELECT * FROM packs WHERE model_code=? AND version=? ORDER BY id DESC LIMIT 1",
+            (model_code, res_row["pack_version"]),
+        ).fetchone() if res_row and res_row["model_code"] == model_code else None
+    else:
+        pack = conn.execute(
+            "SELECT * FROM packs WHERE model_code=? AND status='published' ORDER BY id DESC LIMIT 1",
+            (model_code,),
+        ).fetchone()
     conn.close()
     if not pack:
         return None
@@ -1351,9 +1383,8 @@ def generate_proactive_fp_proposal(model_code: str, fp_video_id: int, result_id:
     overrides = {}
     reasons = []
     if any(k in fb for k in ("颜色", "色偏", "白光", "单色")):
-        overrides["disable_color_check"] = True
-        overrides["hue_diff_thresh"] = 45
-        reasons.append("关闭单色色相误报")
+        overrides["hue_diff_thresh"] = min(40, int(p.get("hue_diff_thresh", 24)) + 4)
+        reasons.append("保留色相检查，小幅调整偏差容限")
     if any(k in fb for k in ("串亮", "漏光", "反光", "贴膜")):
         overrides["extra_px_thresh"] = max(int(p.get("extra_px_thresh", 30)) + 16, 48)
         overrides["lit_thresh"] = min(int(p.get("lit_thresh", 42)) + 6, 98)

@@ -54,7 +54,7 @@ AGENT_SYSTEM_PROMPT = """你是国星光电 Vision Hub 视觉质检中枢的 AI-
 2. **真看图辨真假缺陷（重要）**：当用户让你分析某条 NG 记录或判断真缺陷/误判时，先调用 `inspect_ng_record_images` 获取抓拍图本地路径，再使用 `Read` 工具**亲眼查看图片**，结合图像特征（灯珠是否全黑无光、是否存在面板贴膜反光、是否存在轻微边框偏移）给出明确判断。若是真死灯/真缺陷，**必须明确劝阻盲目调松参数**！
 3. **调优必须走三维守护闭环**：当用户明确要求调优某个料号、消除误判或修改阈值时：
    - 先调用 `get_factory_memory` 与 `get_model_packs_and_params` 读取历史工艺经验与当前线上参数；
-   - 合理设定候选参数覆盖值（支持 `lit_thresh`, `edge_dilate_px`, `miss_px_thresh`, `miss_ratio_thresh`, `extra_px_thresh`, `hue_diff_thresh`, `disable_color_check`），调用 `stage_tuning_proposal`；
+   - 合理设定候选参数覆盖值（支持 `lit_thresh`, `edge_dilate_px`, `miss_px_thresh`, `miss_ratio_thresh`, `extra_px_thresh`, `hue_diff_thresh`），调用 `stage_tuning_proposal`；
    - 该工具会自动在真实视频上跑完**三维守护矩阵**（产线反推误判消除 + 倾斜/暗光稳健性 + 死灯/IC串亮防漏检红线），并把结果实时推到右侧审批面板，等待人工一键确认发布（禁止越权直接篡改产线）。
    - 若防漏检红线失败（说明参数放太松导致死灯或串亮漏检），主动收紧参数再调一次 `stage_tuning_proposal` 直到红线通过或如实向工程师汇报风险！
 4. **结构化可视化输出（克制简洁，零 emoji）**：
@@ -79,7 +79,7 @@ def _tool_get_factory_overview() -> dict:
     conn = db.get_conn()
     total = conn.execute("SELECT COUNT(*) FROM results").fetchone()[0]
     pass_cnt = conn.execute("SELECT COUNT(*) FROM results WHERE overall='PASS'").fetchone()[0]
-    ng_cnt = total - pass_cnt
+    ng_cnt = conn.execute("SELECT COUNT(*) FROM results WHERE overall='NG'").fetchone()[0]
     fp_cnt = conn.execute("SELECT COUNT(*) FROM results WHERE flagged_fp=1").fetchone()[0]
     fp_vids = conn.execute("SELECT COUNT(*) FROM videos WHERE video_type='fp_sample'").fetchone()[0]
     pending_props = conn.execute("SELECT COUNT(*) FROM ai_proposals WHERE status='pending'").fetchone()[0]
@@ -93,7 +93,9 @@ def _tool_get_factory_overview() -> dict:
            FROM results GROUP BY model_code ORDER BY total DESC"""
     ).fetchall()]
     for m in by_model:
-        m["yield_rate"] = round(m["pass_cnt"] * 100.0 / m["total"], 1) if m["total"] else 0.0
+        valid = m["pass_cnt"] + m["ng_cnt"]
+        m["incomplete"] = m["total"] - valid
+        m["yield_rate"] = round(m["pass_cnt"] * 100.0 / valid, 1) if valid else 0.0
 
     by_station = [dict(r) for r in conn.execute(
         """SELECT station_id, COUNT(*) AS total,
@@ -103,7 +105,9 @@ def _tool_get_factory_overview() -> dict:
            FROM results GROUP BY station_id ORDER BY station_id"""
     ).fetchall()]
     for s in by_station:
-        s["yield_rate"] = round(s["pass_cnt"] * 100.0 / s["total"], 1) if s["total"] else 0.0
+        valid = s["pass_cnt"] + s["ng_cnt"]
+        s["incomplete"] = s["total"] - valid
+        s["yield_rate"] = round(s["pass_cnt"] * 100.0 / valid, 1) if valid else 0.0
 
     stations_live = [dict(r) for r in conn.execute(
         "SELECT station_id, loaded_model, loaded_version, ip_addr, last_heartbeat FROM stations ORDER BY station_id"
@@ -118,7 +122,8 @@ def _tool_get_factory_overview() -> dict:
             "total": total,
             "pass": pass_cnt,
             "ng": ng_cnt,
-            "yield_rate": round(pass_cnt * 100.0 / total, 1) if total else 0.0,
+            "incomplete": total - pass_cnt - ng_cnt,
+            "yield_rate": round(pass_cnt * 100.0 / (pass_cnt + ng_cnt), 1) if pass_cnt + ng_cnt else 0.0,
             "flagged_fp": fp_cnt,
             "fp_videos": fp_vids,
             "pending_proposals": pending_props,
@@ -149,13 +154,13 @@ def _tool_query_inspection_results(
     if station_id:
         sql += " AND station_id=?"
         params.append(station_id.strip())
-    if overall in ("PASS", "NG"):
+    if overall in ("PASS", "NG", "INCOMPLETE"):
         sql += " AND overall=?"
         params.append(overall)
     if flagged_fp in (0, 1):
         sql += " AND flagged_fp=?"
         params.append(int(flagged_fp))
-    sql += " ORDER BY id DESC LIMIT ?"
+    sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
     params.append(limit)
 
     conn = db.get_conn()
@@ -177,12 +182,12 @@ def _tool_analyze_defect_patterns(model_code: str = "") -> dict:
     conn = db.get_conn()
     if model_code:
         rows = conn.execute(
-            "SELECT model_code, station_id, sn, overall, flagged_fp, defects_json FROM results WHERE overall='NG' AND model_code=? ORDER BY id DESC LIMIT 200",
+            "SELECT model_code, station_id, sn, overall, flagged_fp, defects_json FROM results WHERE overall='NG' AND model_code=? ORDER BY created_at DESC, id DESC LIMIT 200",
             (model_code.strip(),),
         ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT model_code, station_id, sn, overall, flagged_fp, defects_json FROM results WHERE overall='NG' ORDER BY id DESC LIMIT 200"
+            "SELECT model_code, station_id, sn, overall, flagged_fp, defects_json FROM results WHERE overall='NG' ORDER BY created_at DESC, id DESC LIMIT 200"
         ).fetchall()
     conn.close()
 
@@ -260,11 +265,11 @@ def _tool_inspect_ng_record_images(result_id: int = 0, model_code: str = "") -> 
         row = conn.execute("SELECT * FROM results WHERE id=?", (int(result_id),)).fetchone()
     elif model_code:
         row = conn.execute(
-            "SELECT * FROM results WHERE model_code=? AND overall='NG' ORDER BY id DESC LIMIT 1",
+            "SELECT * FROM results WHERE model_code=? AND overall='NG' ORDER BY created_at DESC, id DESC LIMIT 1",
             (model_code.strip(),),
         ).fetchone()
     else:
-        row = conn.execute("SELECT * FROM results WHERE overall='NG' ORDER BY id DESC LIMIT 1").fetchone()
+        row = conn.execute("SELECT * FROM results WHERE overall='NG' ORDER BY created_at DESC, id DESC LIMIT 1").fetchone()
     conn.close()
     if not row:
         return {"error": "未找到匹配的 NG 检测记录"}
@@ -338,7 +343,8 @@ def _summarize_tool_output(short_name: str, res_obj: Any) -> str:
         return f"错误: {res_obj['error']}"
     if short_name == "get_factory_overview":
         k = res_obj.get("kpi", {})
-        return f"共 {k.get('total', 0)} 块板 · 良率 {k.get('yield_rate', 0)}% · 待审提案 {k.get('pending_proposals', 0)}"
+        rate = f"{k['yield_rate']}%" if k.get('pass') or k.get('ng') else '—'
+        return f"共 {k.get('total', 0)} 次 · 未检完 {k.get('incomplete', 0)} 次 · 良率 {rate} · 待审提案 {k.get('pending_proposals', 0)}"
     if short_name == "query_inspection_results":
         return f"命中 {res_obj.get('count', 0)} 条检测记录"
     if short_name == "analyze_defect_patterns":
@@ -615,7 +621,7 @@ async def _run_claude_code_stream(
 
     @claude_tool(
         "stage_tuning_proposal",
-        "为指定料号生成候选算法插件并自动执行三维防漏检守护回归（误判消除 + 倾斜/暗光稳健 + 死灯/串亮防漏检红线），推入右侧面板等待人工审核发布。overrides_json 为 JSON 字符串，可选字段: lit_thresh, edge_dilate_px, miss_px_thresh, miss_ratio_thresh, extra_px_thresh, hue_diff_thresh, disable_color_check。",
+        "为指定料号生成候选算法插件并自动执行三维防漏检守护回归（误判消除 + 倾斜/暗光稳健 + 死灯/串亮防漏检红线），推入右侧面板等待人工审核发布。overrides_json 为 JSON 字符串，可选字段: lit_thresh, edge_dilate_px, miss_px_thresh, miss_ratio_thresh, extra_px_thresh, hue_diff_thresh。保留颜色检查。",
         {"model_code": str, "title": str, "diagnosis": str, "overrides_json": str, "fp_video_id": int},
     )
     async def mcp_stage_proposal(args):
@@ -885,8 +891,7 @@ async def _run_local_tool_agent_stream(
             if base_pack_id:
                 overrides = {}
                 if any(k in prompt for k in ("单色", "白光", "色偏", "颜色")):
-                    overrides["disable_color_check"] = True
-                    overrides["hue_diff_thresh"] = 45
+                    overrides["hue_diff_thresh"] = min(40, int(cur_p.get("hue_diff_thresh") or 24) + 4)
                 if any(k in prompt for k in ("反光", "贴膜", "串亮", "漏光")):
                     overrides["extra_px_thresh"] = max(int(cur_p.get("extra_px_thresh") or 30) + 15, 46)
                     overrides["lit_thresh"] = min(int(cur_p.get("lit_thresh") or 42) + 6, 98)
@@ -926,15 +931,20 @@ async def _run_local_tool_agent_stream(
         df = await exec_local("analyze_defect_patterns", _tool_analyze_defect_patterns, {})
         k = ov["kpi"]
         lines.append("### 全厂质检态势总览\n")
-        lines.append(f"累计检测 **{k['total']} 块**（PASS **{k['pass']}** / NG **{k['ng']}**），直通良率 **{k['yield_rate']}%**；待审 AI 提案 **{k['pending_proposals']} 项**。\n")
+        rate = f"{k['yield_rate']}%" if k['pass'] + k['ng'] else '暂无有效检测'
+        lines.append(f"累计检测 **{k['total']} 次**（PASS **{k['pass']}** / NG **{k['ng']}** / 未检完 **{k['incomplete']}**），有效检测良率 **{rate}**。待审 AI 提案 **{k['pending_proposals']} 项**。\n")
         if ov["by_model"]:
-            lines.append("| 料号 | 总测 | PASS | NG | 良率 | 平均 ECC |")
-            lines.append("| :--- | ---: | ---: | ---: | ---: | ---: |")
+            lines.append("| 料号 | 总测 | PASS | NG | 未检完 | 良率 | 平均 ECC |")
+            lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |")
             citems = []
             for m in ov["by_model"]:
-                lines.append(f"| **{m['model_code']}** | {m['total']} | {m['pass_cnt']} | {m['ng_cnt']} | **{m['yield_rate']}%** | {m['avg_ecc'] or '-'} |")
+                rate = f"{m['yield_rate']}%" if m['pass_cnt'] + m['ng_cnt'] else '—'
+                lines.append(f"| **{m['model_code']}** | {m['total']} | {m['pass_cnt']} | {m['ng_cnt']} | {m['incomplete']} | **{rate}** | {m['avg_ecc'] or '-'} |")
+                if rate == '—':
+                    continue
                 citems.append({"label": m["model_code"], "value": m["yield_rate"], "color": "green" if m["yield_rate"] >= 85 else ("amber" if m["yield_rate"] >= 60 else "red")})
-            lines.append("\n```chart\n" + json.dumps({"title": "各料号直通良率 (%)", "unit": "%", "items": citems}, ensure_ascii=False) + "\n```\n")
+            if citems:
+                lines.append("\n```chart\n" + json.dumps({"title": "各料号有效检测良率 (%)", "unit": "%", "items": citems}, ensure_ascii=False) + "\n```\n")
         if df["by_category"]:
             lines.append("### 高频不良分布\n")
             for c in df["by_category"][:5]:
